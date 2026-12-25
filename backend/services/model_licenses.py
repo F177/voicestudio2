@@ -159,6 +159,9 @@ _CONDITIONS_LICENSES = frozenset({
     "openrail", "openrail++", "openrail-m", "creativeml-openrail-m",
     "bigscience-openrail-m", "cc-by-sa-3.0", "cc-by-sa-4.0",
     "gpl-3.0", "agpl-3.0", "lgpl-3.0",
+    # Fish Audio Drama 3 (#3129): commercial use only under USD 500k annual
+    # revenue, no hosted TTS service, "Built with Fish Audio" attribution.
+    "fish audio community license 1.0",
 })
 # Deliberately unknown: no assertion, or bespoke terms nobody has categorised.
 _UNKNOWN_LICENSES = frozenset({"noassertion", "other", "unknown", "higgs audio 2"})

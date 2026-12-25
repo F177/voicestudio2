@@ -37,10 +37,18 @@ _SKILL_ID = "direction_parse"
 
 TAXONOMY = {
     "energy":    ["calm", "relaxed", "steady", "energetic", "urgent", "frantic"],
-    "emotion":   ["happy", "sad", "angry", "surprised", "fearful", "neutral", "warm", "cold", "hopeful", "resigned"],
+    "emotion":   ["happy", "sad", "angry", "surprised", "fearful", "neutral", "warm", "cold", "hopeful",
+                  "resigned", "excited", "sarcastic"],
     "pace":      ["slow", "measured", "conversational", "quick", "rushed"],
-    "intimacy":  ["whispered", "intimate", "conversational", "projected", "announcing"],
+    "intimacy":  ["whispered", "intimate", "conversational", "projected", "announcing", "shouting"],
     "formality": ["casual", "neutral", "formal", "clinical"],
+    # Non-verbal sounds the speaker makes on the line (engines with inline
+    # event tags, e.g. Fish Audio Drama 3, voice them; others ignore them).
+    "nonverbal": ["laughing", "sighing"],
+    # How strongly the emotion is played (absent = medium) and why: comedy is
+    # full of performed anger or sadness that must not be voiced as sincere.
+    "intensity": ["light", "strong"],
+    "intent": ["sincere", "playful", "teasing", "sarcastic"],
 }
 
 # Keyword → (dimension, value). Loose hand-written hints for the heuristic parser.
@@ -68,6 +76,28 @@ _KEYWORD_HINTS = {
     "formal": ("formality", "formal"),
     "calm": ("energy", "calm"),
     "energetic": ("energy", "energetic"),
+    "excited": ("emotion", "excited"),
+    "sarcastic": ("emotion", "sarcastic"),
+    "sarcasm": ("emotion", "sarcastic"),
+    "shout": ("intimacy", "shouting"),
+    "shouting": ("intimacy", "shouting"),
+    "yelling": ("intimacy", "shouting"),
+    "laugh": ("nonverbal", "laughing"),
+    "laughs": ("nonverbal", "laughing"),
+    "laughing": ("nonverbal", "laughing"),
+    "sigh": ("nonverbal", "sighing"),
+    "sighs": ("nonverbal", "sighing"),
+    "sighing": ("nonverbal", "sighing"),
+    "light": ("intensity", "light"),
+    "slightly": ("intensity", "light"),
+    "mild": ("intensity", "light"),
+    "strong": ("intensity", "strong"),
+    "very": ("intensity", "strong"),
+    "playful": ("intent", "playful"),
+    "playfully": ("intent", "playful"),
+    "joking": ("intent", "playful"),
+    "teasing": ("intent", "teasing"),
+    "sincere": ("intent", "sincere"),
 }
 
 
@@ -83,8 +113,9 @@ class Direction:
         return not any(self.tokens.values())
 
     def instruct_prompt(self) -> str:
-        """Flatten into a TTS instruct string. Order: emotion, energy, pace, intimacy, formality."""
-        order = ["emotion", "energy", "pace", "intimacy", "formality"]
+        """Flatten into a TTS instruct string.
+        Order: emotion, energy, pace, intimacy, formality, nonverbal, intensity, intent."""
+        order = ["emotion", "energy", "pace", "intimacy", "formality", "nonverbal", "intensity", "intent"]
         terms: list[str] = []
         for dim in order:
             for v in self.tokens.get(dim, []):

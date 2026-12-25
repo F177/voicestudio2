@@ -4319,5 +4319,31 @@
       "failed": "Non riuscito",
       "cancelled": "Annullato"
     }
+  },
+  "dubReview": {
+    "title": "Revisione",
+    "stageTranscript": "1 · Frasi e parlanti",
+    "stageDub": "2 · Doppiaggio",
+    "dubNotReady": "Genera prima il doppiaggio",
+    "progress": "{{done}} di {{total}} revisionate",
+    "suspiciousCount": "{{n}} da controllare prima",
+    "next": "Prossima da revisionare",
+    "allDone": "Tutto revisionato",
+    "playOriginal": "Originale",
+    "playDub": "Doppiaggio",
+    "takes": "3 versioni",
+    "takesLoading": "Generazione versioni…",
+    "takesUnavailable": "Le versioni richiedono una voce clonata dal video",
+    "takesHint": "Ascolta e scegli la versione migliore",
+    "takeLabel": "Versione {{number}}",
+    "useTake": "Usa questa",
+    "takePicked": "versione scelta",
+    "reviewed": "Revisionata",
+    "reason": {
+      "translation": "traduzione",
+      "timing": "tempi",
+      "speed": "accelerata",
+      "recognition": "controlla parole"
+    }
   }
 }

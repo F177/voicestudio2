@@ -1,19 +1,23 @@
-# VoiceStudio — audio.cpp Engines (Breeze-TTS-2, dots.tts)
+# VoiceStudio — audio.cpp Engines (Breeze-TTS-2, dots.tts, Fish Audio Drama 3)
 
 [audio.cpp](https://github.com/0xShug0/audio.cpp) is a pure-C++ ggml audio
 inference framework with prebuilt binaries for Windows, macOS, and Linux and
 no Python dependency. VoiceStudio discovers the compute providers compiled
 into the installed binary and selects the best available device. VoiceStudio drives its
-`audiocpp_server` over loopback HTTP. Two engines share one runtime:
+`audiocpp_server` over loopback HTTP. Three engines share one runtime:
 
 - **`audiocpp`** — the **`breeze_tts`** family: **Breeze-TTS-2** (BreezeBlue,
   3B params, English + Chinese, voice clone + voice design + voice direction,
   24 kHz). Research/non-commercial weights.
 - **`audiocpp-dots`** — the **`dots_tts`** family: **dots.tts SOAR**
   (multilingual zero-shot voice cloning, Apache-2.0). See [dots.tts](#dotstts).
+- **`audiocpp-drama3`** — the **`fish_drama3`** family: **Fish Audio Drama 3**
+  (expressive multilingual voice cloning, 44.1 kHz, ~23 GB). Built with Fish
+  Audio. See [Fish Audio Drama 3](#fish-audio-drama-3).
 
-> **Opt-in, and never a default.** Select `audiocpp` or `audiocpp-dots`
-> explicitly in **Model Catalogue → Engines** (or `OMNIVOICE_TTS_BACKEND`).
+> **Opt-in, and never a default.** Select `audiocpp`, `audiocpp-dots` or
+> `audiocpp-drama3` explicitly in **Model Catalogue → Engines** (or
+> `OMNIVOICE_TTS_BACKEND`).
 
 ## License — read before enabling
 
@@ -24,6 +28,16 @@ into the installed binary and selects the best available device. VoiceStudio dri
   https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/main/LICENSE).
   Self-hosted outputs inherit the restriction; a BreezeBlue paid
   subscription covers hosted-platform outputs only, not this engine.
+- **Fish Audio Drama 3 weights** (`fishaudio/drama-3`, converted by
+  `Jmica/Drama-3-GGUF`): [Fish Audio Community License 1.0](
+  https://huggingface.co/Jmica/Drama-3-GGUF/blob/060acc8e5d9e5d16baf647c775dfe1a1438f5f35/LICENSE).
+  Free for research and non-commercial use; commercial use only while your
+  total annual revenue is below USD 500,000. Producing dubs or voiceovers for
+  clients counts as a production service and is allowed under that threshold;
+  offering self-serve or API text-to-speech/voice cloning to others is a
+  "Hosted Service" and needs a separate licence. Show "Built with Fish Audio"
+  where you distribute it, and never imitate an identifiable person without
+  their consent. This summary is not legal advice.
 
 ## Platform support
 
@@ -133,6 +147,66 @@ which has no Windows install path ([#2665](https://github.com/debpalash/VoiceStu
 It runs its own server on port `17861` with `server.json` and `server.log`
 under the app data `audiocpp-dots/` directory.
 
+## Fish Audio Drama 3
+
+`audiocpp-drama3` runs [Fish Audio Drama 3](https://huggingface.co/fishaudio/drama-3)
+([#3129](https://github.com/debpalash/VoiceStudio/issues/3129)): a 40-layer
+hybrid attention/mixture-of-experts model with the Fish DAC codec. It clones a
+voice from a reference clip plus its transcript, reads the language from the
+text, and decodes 44.1 kHz audio. There is no voice design mode; write delivery
+cues into the text instead.
+
+1. Install the runtime as above (audio.cpp v0.9.3 or newer; VoiceStudio pins
+   v0.9.4). On Linux, check [glibc](#linux-glibc) first.
+2. In **Model Catalogue (TTS tab → audio.cpp · Fish Audio Drama 3 → Weights)**,
+   install **Fish Audio Drama 3** (~24.6 GB: the Q4_K-experts / Q8_0-backbone
+   package from `Jmica/Drama-3-GGUF`, pinned to revision `060acc8`). Review the
+   licence note first.
+3. Pick `audiocpp-drama3` and clone a voice. The first generate loads the model
+   (allow a minute); later lines reuse it.
+
+**Memory.** Measured on an NVIDIA A40 (46 GB) with the CUDA runtime: ~22.3 GB
+peak GPU memory with an 8192-token context, about 1.8x faster than real time
+after loading. On smaller GPUs VoiceStudio keeps part of the routed experts in
+system RAM (`fish_drama3.cpu_expert_layers`), chosen from the detected GPU
+memory: none at 32 GB and up, 4 layers at 22 GB, 24 layers at 14 GB, all 40
+below that. Offloading is slower and needs matching free system RAM. Override
+it with `OMNIVOICE_AUDIOCPP_DRAMA3_CPU_EXPERT_LAYERS`. The smaller
+`drama-3-backbone-8bit-experts-Q2_K.gguf` (15.9 GB) and `…-Q3_K_S.gguf`
+(18.9 GB) packages from the same repository work through
+`OMNIVOICE_AUDIOCPP_DRAMA3_PACKAGE` with `OMNIVOICE_AUDIOCPP_DRAMA3_MODEL`.
+
+It runs its own server on port `17862` with `server.json` and `server.log`
+under the app data `audiocpp-drama3/` directory.
+
+**Accent in dubs.** Drama 3 has no language setting: a clone speaks the target
+language with its reference speaker's accent, so an English speaker reads
+Portuguese with an American accent whatever the seed. When a dub targets
+Brazilian Portuguese (dialect **pt-BR** in the translation panel), every line
+starts with a `[Brazilian accent]` tag, ahead of any emotion tags, and every
+word is kept. Each cloned speaker also renders with one fixed seed, so lines
+don't drift between accents. Other dialects have no tested tag yet; check new
+ones with `scripts/drama3_tag_test.py --set accent`.
+
+### Linux glibc
+
+The upstream v0.9.4 Linux prebuilt needs glibc 2.43, newer than current LTS
+distributions ship (Ubuntu 24.04 has 2.39), so it exits before starting and
+VoiceStudio reports the glibc version it needs. Build the runtime on the same
+system instead and point VoiceStudio at it:
+
+```bash
+git clone --depth 1 --branch v0.9.4 https://github.com/0xShug0/audio.cpp.git
+cd audio.cpp
+# NVIDIA: needs the CUDA toolkit, GCC 13+ and CMake. --cuda-arch native builds for this GPU only.
+scripts/build_linux.sh --backend cuda --cuda-arch native --target audiocpp_server
+export OMNIVOICE_AUDIOCPP_BIN="$PWD/build/linux-cuda-release/bin/audiocpp_server"
+```
+
+Use `--backend vulkan` instead of `cuda` for AMD or Intel GPUs. Building only
+the families you use is faster, for example
+`--model-set custom --models fish_drama3`.
+
 ## Voice modes
 
 Breeze-TTS-2 (`audiocpp`). All three go through the one speech endpoint — reference presence selects:
@@ -158,9 +232,16 @@ Breeze-TTS-2 (`audiocpp`). All three go through the one speech endpoint — refe
 | `OMNIVOICE_AUDIOCPP_DOTS_MODEL` | Model Catalogue cache | dots.tts GGUF file or directory override. |
 | `OMNIVOICE_AUDIOCPP_DOTS_PACKAGE` | `dots-tts-soar-q8_0.gguf` | dots.tts package filename (`dots-tts-soar-bf16.gguf` for full precision). |
 | `OMNIVOICE_AUDIOCPP_DOTS_PORT` | `17861` | dots.tts loopback port. |
+| `OMNIVOICE_AUDIOCPP_DRAMA3_MODEL` | Model Catalogue cache | Drama 3 GGUF file or directory override. |
+| `OMNIVOICE_AUDIOCPP_DRAMA3_PACKAGE` | `drama-3-backbone-8bit-experts-Q4_K_S.gguf` | Drama 3 package filename. |
+| `OMNIVOICE_AUDIOCPP_DRAMA3_PORT` | `17862` | Drama 3 loopback port. |
+| `OMNIVOICE_AUDIOCPP_DRAMA3_CPU_EXPERT_LAYERS` | from GPU memory | Routed-expert layers (0–40) kept in system RAM. |
+| `OMNIVOICE_AUDIOCPP_DRAMA3_CONTEXT` | `8192` | Context length in tokens (1024–65536). |
+| `OMNIVOICE_AUDIOCPP_DRAMA3_CUDA_PERF` | off | `1` enables the fused `cuda_perf` path on CUDA (faster; can change sampled audio). |
 
-`OMNIVOICE_AUDIOCPP_BIN`/`_DIR`/`_BACKEND`/`_DEVICE` apply to both engines; the
-`_MODEL`/`_PACKAGE`/`_PORT` variables without `DOTS` apply to Breeze-TTS-2 only.
+`OMNIVOICE_AUDIOCPP_BIN`/`_DIR`/`_BACKEND`/`_DEVICE` apply to every engine; the
+`_MODEL`/`_PACKAGE`/`_PORT` variables without `DOTS` or `DRAMA3` apply to
+Breeze-TTS-2 only.
 
 The audio.cpp overrides take precedence over the global Settings compute
 choice. A global CUDA/ROCm choice can match an NVIDIA/AMD GPU exposed through
@@ -180,7 +261,12 @@ The managed loopback port may be taken. Check `server.log` next to
 `server.json` in the app data `audiocpp/` directory, or set a different
 `OMNIVOICE_AUDIOCPP_PORT` and restart VoiceStudio.
 
-### `Breeze-TTS-2 ... not installed`, `dots.tts ... not installed` or `package ... not completely installed`
+### `The audio.cpp v0.9.4 Linux prebuilt needs glibc ...`
+
+Your Linux system's C library is older than the prebuilt requires. Build the
+runtime from source as described in [Linux glibc](#linux-glibc).
+
+### `Breeze-TTS-2 ... not installed`, `dots.tts ... not installed`, `Fish Audio Drama 3 ... not installed` or `package ... not completely installed`
 
 Install the model from **Model Catalogue (TTS tab → the engine's Weights)**. If an interrupted install
 left it incomplete, use **Reinstall** there. If the error persists after a

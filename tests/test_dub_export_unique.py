@@ -242,7 +242,9 @@ class TestDubExportUniqueness:
         )
         streams = json.loads(probe.stdout)["streams"]
         defaults = [index for index, stream in enumerate(streams) if stream["disposition"]["default"]]
-        assert defaults == [1], "the dubbed stream follows the original and must be the sole default"
+        # #3129: players that ignore the flag play the FIRST audio track, so
+        # the dub comes first and the original last.
+        assert defaults == [0], "the dubbed stream comes first and must be the sole default"
 
     def test_mp4_export_produces_unique_file_each_call(self, app_client):
         client, dc, dx, tmp = app_client

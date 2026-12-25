@@ -450,7 +450,7 @@ def _decode_audio_16k_mono(audio_path: str):
 #: The OpenAI transcription routes and the dictation vocabulary prompt both
 #: filter their settings through ``transcribe_request_kwargs`` below, so an
 #: engine only ever receives the options its own signature names.
-TRANSCRIBE_REQUEST_OPTIONS = ("language", "initial_prompt", "temperature", "task")
+TRANSCRIBE_REQUEST_OPTIONS = ("language", "initial_prompt", "temperature", "task", "vad_filter")
 
 
 def transcribe_request_kwargs(backend, options: dict) -> dict:
@@ -1403,8 +1403,14 @@ class FasterWhisperBackend(ASRBackend):
     def transcribe(self, audio_path: str, *, word_timestamps: bool = True,
                    language: str | None = None, initial_prompt: str | None = None,
                    temperature: float | None = None,
-                   task: str = "transcribe") -> dict:
-        """Transcribe through the active worker or local model and normalize segments."""
+                   task: str = "transcribe", vad_filter: bool = True) -> dict:
+        """Transcribe through the active worker or local model and normalize segments.
+
+        ``vad_filter=False`` decodes the audio whole. Silero VAD glues the
+        speech pieces together, and on stand-up crowd work Whisper then lost
+        all punctuation and dropped short replies (#3129); callers that
+        transcribe separated vocals turn it off.
+        """
         self._ensure_model()
         if getattr(self, "_rocm_asr_proxy", None) is not None:
             from core.windows_rocm.asr_isolation import transcribe_isolated
@@ -1424,7 +1430,7 @@ class FasterWhisperBackend(ASRBackend):
         segments_iter, info = self._model.transcribe(
             audio_path,
             word_timestamps=word_timestamps,
-            vad_filter=True,  # built-in Silero VAD — cleaner segment starts
+            vad_filter=vad_filter,  # built-in Silero VAD — cleaner segment starts
             **asr_decode_defaults(),
             **WHISPER_LONG_FORM_OPTIONS,
             **whisper_request_options(language, initial_prompt, temperature, task),

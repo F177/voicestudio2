@@ -167,6 +167,31 @@
       ]
     },
     {
+      "id": "Jmica/Drama-3-GGUF",
+      "license": "Fish Audio Community License 1.0",
+      "commercial_use": false,
+      "review_status": "unreviewed",
+      "credit": "Fish Audio Drama 3 — 39 AI, Inc. (fishaudio/drama-3); GGUF conversion: Jmica/Drama-3-GGUF. Built with Fish Audio.",
+      "source_url": "https://huggingface.co/Jmica/Drama-3-GGUF",
+      "evidence_url": "https://huggingface.co/Jmica/Drama-3-GGUF/blob/060acc8e5d9e5d16baf647c775dfe1a1438f5f35/LICENSE",
+      "revision": "060acc8e5d9e5d16baf647c775dfe1a1438f5f35",
+      "engines": [
+        "audiocpp-drama3"
+      ],
+      "configured_at": "backend/config/models.yaml",
+      "notes": "Independent GGUF conversion (V2) of fishaudio/drama-3 revision 78e5ab79e49aa9a25abe8799eff2c4d73a1c3216 for the audio.cpp fish_drama3 family. The repository ships the Fish Audio Community License 1.0 and its NOTICE. The licence permits research/non-commercial use and commercial use only while the licensee's annual revenue is below USD 500,000, excludes self-serve hosted TTS/voice-cloning services, requires 'Built with Fish Audio' attribution and forbids imitating an identifiable person without consent. Not legal clearance.",
+      "runtime_revision": "060acc8e5d9e5d16baf647c775dfe1a1438f5f35",
+      "runtime_pin_scope": "central",
+      "runtime_pin_source": "backend/services/hf_revisions.py",
+      "component_closure": "incomplete",
+      "commercial_inference": "restricted",
+      "commercial_outputs": "unknown",
+      "documents": [],
+      "artifacts": [],
+      "required_components": [],
+      "upstream_access": "unknown"
+    },
+    {
       "id": "audio-cpp/audio.cpp-gguf:dots-tts-soar-q8_0",
       "license": "apache-2.0",
       "commercial_use": false,

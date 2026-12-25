@@ -706,6 +706,9 @@ async def dub_translate(req: TranslateRequest):
                 return JSONResponse(status_code=400, content={"error": friendly})
 
             from services import translation_quality as tq
+            from services.translation_scene import (
+                line_context_clause, runaway, scene_windows as build_scene_windows,
+            )
 
             # Two-stage quality toggles. None (old clients) = ON — an LLM
             # translator is active on this branch by definition.
@@ -761,6 +764,9 @@ async def dub_translate(req: TranslateRequest):
                     f"Translate the user's text from {src_name} into "
                     f"{tgt_name}.{script_clause}{dia_clause} "
                     f"{translation_style_brief(req)} "
+                    f"Translate only what the line says: never add words, "
+                    f"replies, questions or details that are not in it. "
+                    f"{_REGISTER_RULE} "
                     f"Reply ONLY with the translated {tgt_name} text, do not "
                     f"add quotes, notes, headers, explanations, or commentary."
                 )
@@ -776,15 +782,23 @@ async def dub_translate(req: TranslateRequest):
                     return {"id": seg.id, "text": seg.text}
                 tgt_code = seg.target_lang if seg.target_lang else req.target_lang
                 system_msg = _build_prompt(src_lang, tgt_code)
+                scene_clause = line_context_clause(
+                    scene_windows.get(str(seg.id)), source_text=seg.text,
+                    slot_seconds=seg.slot_seconds,
+                )
                 last_err = None
+                wrong_script = False
                 # Up to 2 attempts: if the first response fails the
                 # script-ratio gate (e.g. Hindi target but mostly Latin
-                # output), retry once with a more emphatic instruction.
+                # output), retry once with a more emphatic instruction; if it
+                # translated the scene too, retry once without the scene.
                 for attempt in range(2):
                     sys_for_attempt = system_msg
-                    if attempt == 1:
+                    if scene_clause:
+                        sys_for_attempt = sys_for_attempt + "\n\n" + scene_clause
+                    if attempt == 1 and wrong_script:
                         sys_for_attempt = (
-                            system_msg
+                            sys_for_attempt
                             + " Your previous attempt produced output in the "
                             "wrong language or script. Output ONLY the "
                             f"{LANG_NAMES.get(tgt_code, tgt_code)} translation."
@@ -805,7 +819,16 @@ async def dub_translate(req: TranslateRequest):
                         if not out_text:
                             last_err = "empty LLM response"
                             continue
+                        if scene_clause and runaway(out_text, seg.text) and attempt == 0:
+                            logger.warning(
+                                "translate %s: output pulled in the scene (%d vs %d chars); "
+                                "retrying without it", seg.id, len(out_text), len(seg.text),
+                            )
+                            scene_clause = ""
+                            last_err = "translated the scene context"
+                            continue
                         if not _looks_like_target(out_text, tgt_code):
+                            wrong_script = True
                             last_err = (
                                 f"LLM output script_ratio={_script_ratio(out_text, tgt_code):.2f} "
                                 f"below threshold for {tgt_code}"
@@ -834,7 +857,7 @@ async def dub_translate(req: TranslateRequest):
                                     source_lang=src_lang,
                                     target_lang=tgt_code,
                                     target_name=LANG_NAMES.get(tgt_code, tgt_code),
-                                    extra_clause="\n".join(filter(None, [context_extra, translation_style_brief(req)])),
+                                    extra_clause="\n".join(filter(None, [context_extra, _REGISTER_RULE, translation_style_brief(req)])),
                                 )
                             except Exception as e:  # noqa: BLE001
                                 logger.warning("reflect pass skipped for %s: %s",
@@ -857,6 +880,13 @@ async def dub_translate(req: TranslateRequest):
                 return {"id": seg.id, "text": seg.text,
                         "error": scrub_provider_error(last_err, api_key) or "llm-failed"}
 
+            # Option A (#3129): each line sees its neighbours, speaker and time.
+            _scene_job = _get_job(req.job_id) if getattr(req, "job_id", None) else None
+            scene_windows = {} if req.scene_context is False else build_scene_windows(
+                [{"id": s.id, "text": s.text, "speaker": s.speaker, "start": s.start}
+                 for s in req.segments],
+                (_scene_job or {}).get("segments") if _scene_job else None,
+            )
             tasks = [loop.run_in_executor(_cpu_pool, _translate_llm, seg) for seg in req.segments]
             translated = await asyncio.gather(*tasks)
             translated.sort(key=lambda x: str(x["id"]))
@@ -1409,6 +1439,17 @@ async def _maybe_cinematic(translated, req, src_lang, loop, *, already_llm=False
         "quality_used": quality,
         **_dialect_flags(req, applied=bool(dialect_hint)),
     }
+
+
+#: A dub keeps the original's register (#3129): the LLM softened "Fuck you"
+#: to "que se dane" in one line and kept "se foda" in the next, and turned
+#: "you might as well have shat in their oven" into "você estragou tudo",
+#: losing the joke. A user's style brief can still ask for a clean version.
+_REGISTER_RULE = (
+    "Keep the register of the original: profanity, insults, slang and crude "
+    "jokes stay exactly as strong as in the line, never softened, censored or "
+    "replaced by a milder phrase."
+)
 
 
 def translation_style_brief(req) -> str:

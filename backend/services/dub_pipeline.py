@@ -1561,6 +1561,10 @@ _BACKGROUND_LOST_NOTICE = (
 )
 
 
+class _SeparationDone(Exception):
+    """Internal: the crowd-aware chain succeeded, so skip the Demucs ladder."""
+
+
 def _demucs_aborted(job_id: str) -> bool:
     """True once the user aborted or deleted the job (its procs were killed)."""
     job = _dub_jobs.get(job_id)
@@ -1631,6 +1635,72 @@ async def _separate_background(job_id: str, audio_in: str, job_dir: str, *, path
         if _demucs_aborted(job_id):
             break
     raise Exception(" | ".join(failures))
+
+
+async def _separate_roformer_crowd(
+    job_id: str, audio_in: str, job_dir: str, vocals_out: str, background_out: str, plan, *, paths=(),
+) -> AsyncIterator[tuple]:
+    """Crowd-aware separation (services.speech_separation): speech-only vocals,
+    instrumental + audience as background. Yields ('progress', pct) and finally
+    ('done', stats); raises on any failure so the caller can fall back to Demucs."""
+    from services import speech_separation as ss
+
+    work = os.path.join(job_dir, "roformer")
+    shutil.rmtree(work, ignore_errors=True)
+    stages = (
+        ("BS-RoFormer", ss.VOCALS_MODEL, audio_in, os.path.join(work, "stage1"), 0),
+        ("Crowd RoFormer", ss.CROWD_MODEL, None, os.path.join(work, "stage2"), 50),
+    )
+    stems = {}
+    try:
+        for label, model, source, out_dir, base in stages:
+            if source is None:
+                source = str(stems["vocals"])
+            os.makedirs(out_dir, exist_ok=True)
+            cmd = ss.separator_cmd(plan, source, model, out_dir)
+            rc, stderr_full, last = -1, b"", -1
+            async for evt in run_proc_streaming_stderr(job_id, cmd, timeout=ss.STEP_TIMEOUT_S):
+                if evt[0] == "stderr":
+                    m = re.search(r"(\d{1,3})%", evt[1])
+                    if m:
+                        pct = base + max(0, min(100, int(m.group(1)))) // 2
+                        if pct != last:
+                            last = pct
+                            yield ("progress", pct)
+                elif evt[0] == "done":
+                    rc, stderr_full = evt[1], evt[2]
+            if rc != 0:
+                raise RuntimeError(_media_process_error(label, rc, stderr_full, paths=(*paths, work)))
+            if base == 0:
+                stems["vocals"], stems["instrumental"] = ss.stage1_stems(out_dir)
+            else:
+                stems["speech"], stems["crowd"] = ss.stage2_stems(out_dir)
+        stats = await asyncio.to_thread(
+            ss.write_stems, stems["speech"], stems["instrumental"], stems["crowd"],
+            vocals_out, background_out,
+        )
+        # Optional stage 3: a reverb-free copy of the speech for clone
+        # references. Best effort — without it cloning uses the room-y speech.
+        dry_dir = os.path.join(work, "stage3")
+        os.makedirs(dry_dir, exist_ok=True)
+        try:
+            rc, stderr_full = -1, b""
+            cmd = ss.separator_cmd(plan, vocals_out, ss.DEREVERB_MODEL, dry_dir)
+            async for evt in run_proc_streaming_stderr(job_id, cmd, timeout=ss.STEP_TIMEOUT_S):
+                if evt[0] == "done":
+                    rc, stderr_full = evt[1], evt[2]
+            if rc != 0:
+                raise RuntimeError(_media_process_error("De-reverb RoFormer", rc, stderr_full, paths=(*paths, work)))
+            dry_out = os.path.join(os.path.dirname(vocals_out), "vocals_dry.wav")
+            shutil.copyfile(ss.stage3_dry_stem(dry_dir), dry_out + ".tmp.wav")
+            os.replace(dry_out + ".tmp.wav", dry_out)
+            stats["dry_speech"] = True
+        except (RuntimeError, OSError) as exc:
+            logger.warning("De-reverb for clone references skipped for %s: %s", log_safe(job_id), log_safe(exc, limit=600))
+            stats["dry_speech"] = False
+        yield ("done", stats)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 async def ingest_pipeline(
@@ -1898,11 +1968,40 @@ async def ingest_pipeline(
             yield prep_event("extract_done", job_id=job_id, duration=round(dur, 2), filename=filename)
 
             vocals_path = os.path.join(job_dir, "vocals.wav")
+            vocals_dry_path = os.path.join(job_dir, "vocals_dry.wav")
             no_vocals_path = os.path.join(job_dir, "no_vocals.wav")
             scene_cuts: list = []
 
             yield prep_event("demucs_start")
+            separated = False
             try:
+                from services import speech_separation
+                plan = speech_separation.selected_plan()
+            except RuntimeError as e:
+                logger.warning("Crowd-aware separation unavailable, using Demucs: %s", log_safe(e))
+                plan = None
+            if plan is not None:
+                try:
+                    async for evt in _separate_roformer_crowd(
+                        job_id, audio_hq_path or audio_path, job_dir, vocals_path, no_vocals_path, plan,
+                        paths=(audio_hq_path, audio_path, job_dir),
+                    ):
+                        if evt[0] == "progress":
+                            yield prep_event("demucs_progress", percent=evt[1])
+                        elif evt[0] == "done":
+                            logger.info("Crowd-aware separation for %s: %s", log_safe(job_id), evt[1])
+                    separated = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    from core.scrub import scrub_text
+                    logger.warning(
+                        "Crowd-aware separation failed for %s, falling back to Demucs: %s",
+                        log_safe(job_id), log_safe(f"{type(e).__name__}: {scrub_text(str(e))}", limit=4000),
+                    )
+            try:
+                if separated:
+                    raise _SeparationDone()
                 async for evt in _separate_background(
                     job_id, audio_hq_path or audio_path, job_dir, paths=(audio_hq_path, audio_path, job_dir),
                 ):
@@ -1920,6 +2019,8 @@ async def ingest_pipeline(
                     shutil.move(os.path.join(demucs_out, "vocals.wav"), vocals_path)
                     shutil.move(os.path.join(demucs_out, "no_vocals.wav"), no_vocals_path)
                     shutil.rmtree(os.path.join(job_dir, "htdemucs"), ignore_errors=True)
+            except _SeparationDone:
+                pass  # the RoFormer chain already wrote both stems
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1991,6 +2092,9 @@ async def ingest_pipeline(
                 job_id,
                 {
                     "vocals_path": vocals_path,
+                    # Reverb-free speech for clone references (RoFormer chain
+                    # only); vocals_path keeps the room for ASR and analysis.
+                    "vocals_dry_path": vocals_dry_path if (separated and os.path.exists(vocals_dry_path)) else None,
                     "no_vocals_path": no_vocals_path,
                     "background_separation": "ok" if has_bg else "failed",
                     "thumb_path": thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,

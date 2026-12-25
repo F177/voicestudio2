@@ -584,6 +584,7 @@
     "body_required": true,
     "encoding": "application/json",
     "fields": [
+      "dialect",
       "fit_options",
       "guidance_scale",
       "instruct",
@@ -643,6 +644,7 @@
     "body_required": true,
     "encoding": "application/json",
     "fields": [
+      "dialect",
       "duration",
       "instruct",
       "language",
@@ -746,6 +748,7 @@
       "provider",
       "quality",
       "reflect",
+      "scene_context",
       "segments",
       "source_lang",
       "target_lang",

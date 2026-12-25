@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import shutil
 import tempfile
+from dataclasses import dataclass
 import torch
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -24,7 +25,7 @@ from services.model_manager import _gpu_pool, await_free_engine, run_on_gpu_pool
 from services.srt_parser import vouch_cue_source
 from services.tts_backend import (
     TTSBackend, active_backend_id, ensure_active_engine_licence, resolve_generation_backend,
-    seed_engine_call,
+    seed_engine_call, speaker_seed,
 )
 from services.dub_batching import batch_timeout_s, native_batch_width
 from services.audio_dsp import MASTERING_CHAIN, apply_mastering, normalize_audio, apply_effects_chain, get_effect_chain, trim_speech_padding
@@ -53,6 +54,190 @@ from services.dub_pipeline import (
 from omnivoice.utils.voice_design import heal_design_instruct
 
 logger = logging.getLogger("omnivoice.dub")
+
+
+@dataclass
+class AutoReference:
+    """The reference a line of an auto-cloned speaker is voiced from."""
+    ref_audio: object
+    ref_text: object
+    single_use: bool
+    speaker: object
+
+
+def resolve_auto_reference(job: dict, profile_id, seg_id, voice_match: str, memo: dict | None = None):
+    """Reference for an ``auto:``/``auto-seg:`` voice binding, else None.
+
+    Shared by the dub render and the take generator (#3129) so a take the user
+    picks is voiced from exactly the reference the final render uses.
+    """
+    if not profile_id or not (profile_id.startswith("auto-seg:") or profile_id.startswith("auto:")):
+        return None
+    ref_audio = None
+    ref_text = None
+    ref_single_use = False
+    clone_speaker = None
+    if profile_id and profile_id.startswith("auto-seg:"):
+        sid = profile_id[len("auto-seg:"):]
+        info = (job.get("segment_clones") or {}).get(sid)
+        # voice_match="consistent": an auto-seg binding to the
+        # segment's OWN id is the server default from prepare —
+        # heuristic diarization skips speaker-clone extraction, so
+        # every long line gets `auto-seg:{its own id}` (see
+        # dub_core's assignment loop). That's not a user choice
+        # (the Voice dropdown can't even render auto-seg ids), so
+        # swap it for the speaker's ONE consistent reference. A
+        # CROSS binding (sid != this segment) can only come from an
+        # explicit request — honour its clip unchanged.
+        _consistent_alt = None
+        _spk_key = _speaker_key_for_segment(job, sid)
+        clone_speaker = _spk_key
+        if voice_match == "consistent" and sid == str(seg_id):
+            if _spk_key:
+                _consistent_alt = resolve_consistent_ref(
+                    job, _spk_key, memo
+                )
+        if _consistent_alt:
+            ref_audio = _consistent_alt.get("ref_audio")
+            ref_text = _consistent_alt.get("ref_text")
+            # Shared by every segment of the speaker → multi-use;
+            # keep it warm in the prompt cache (#1132 semantics).
+        elif info:
+            ref_audio = info.get("ref_audio")
+            ref_text = info.get("ref_text")
+            ref_single_use = True
+        pass
+
+    elif profile_id and profile_id.startswith("auto:"):
+        key = profile_id[len("auto:"):]
+        clone_speaker = key
+        if voice_match == "consistent":
+            # ONE reference per speaker for the whole dub: the
+            # pooled per-speaker clone, else the deterministic
+            # segment-clip pick (heuristic-diarized jobs have no
+            # speaker_clones at all — the key case). Multi-use by
+            # construction → ref_single_use stays False so the
+            # prompt cache keeps it warm across segments (#1132).
+            auto = resolve_consistent_ref(job, key, memo)
+            if auto:
+                ref_audio = auto.get("ref_audio")
+                ref_text = auto.get("ref_text")
+        else:
+            # per_line (DEFAULT) — #486: an `auto:{speaker}`
+            # binding still prefers THIS segment's own per-segment
+            # ref when one exists (cut from this line's source
+            # audio → matches its prosody), falling back to the
+            # per-speaker clone otherwise. This keeps the Wave 3.2
+            # per-segment-ref quality win while letting every
+            # segment carry the UI-visible `auto:` id the dub
+            # editor's Voice dropdown can actually render ("From
+            # Video → Speaker N"). `seg_id` is closed over from
+            # the per-segment loop below.
+            segment_speaker_key = _speaker_key_for_segment(
+                job, seg_id
+            )
+            # Legacy jobs may not persist diarized segment rows.
+            # Preserve their established per-line preference; only
+            # suppress it when current metadata proves the user
+            # explicitly selected a different speaker.
+            selected_is_segment_speaker = (
+                segment_speaker_key is None or segment_speaker_key == key
+            )
+            seg_ref = (
+                (job.get("segment_clones") or {}).get(str(seg_id))
+                if selected_is_segment_speaker
+                else None
+            )
+            if _ref_within_limit(seg_ref):
+                ref_audio = seg_ref.get("ref_audio")
+                ref_text = seg_ref.get("ref_text")
+                ref_single_use = True
+            else:
+                auto = _find_speaker_clone(
+                    job.get("speaker_clones") or {}, key
+                )
+                if not _ref_within_limit(auto):
+                    # Short lines may have no line-specific clip.
+                    # Reuse this speaker's best source instead of
+                    # silently reverting to the engine default.
+                    auto = resolve_consistent_ref(
+                        job, key, memo
+                    )
+                if auto:
+                    ref_audio = auto.get("ref_audio")
+                    ref_text = auto.get("ref_text")
+        pass
+
+    return AutoReference(ref_audio, ref_text, ref_single_use, clone_speaker)
+
+
+class _TailGuard:
+    """Per-render wrapper around services.tail_guard (#3129).
+
+    On for engines that declare ``trims_generated_tail`` (Fish Audio Drama 3);
+    ``OMNIVOICE_DUB_TAIL_GUARD=all`` turns it on for every engine and ``off``
+    turns it off. Uses the ASR the user already installed, loaded once per
+    render and only when a line needs it; with no ASR model on disk it stays
+    off instead of downloading one. Any failure keeps the line as generated.
+    """
+
+    def __init__(self, backend, lang_code: str | None):
+        mode = os.environ.get("OMNIVOICE_DUB_TAIL_GUARD", "auto").strip().lower()
+        if mode in ("0", "off", "false", "no"):
+            self.enabled = False
+        elif mode in ("1", "all", "on", "true"):
+            self.enabled = True
+        else:
+            self.enabled = bool(getattr(backend, "trims_generated_tail", False))
+        self._lang = (lang_code or "").split("-")[0] or None
+        self._asr = None
+        self.cuts: dict[str, dict] = {}
+
+    def _load(self):
+        if self._asr is None:
+            from services.asr_backend import asr_model_missing_error, load_active_asr_backend
+
+            if asr_model_missing_error() is not None:
+                logger.info("tail guard off: no ASR model installed")
+                self.enabled = False
+                return None
+            self._asr = load_active_asr_backend()
+        return self._asr
+
+    def _transcribe(self, audio, sr, language):
+        import soundfile as sf
+        from services.asr_backend import transcribe_request_kwargs
+
+        asr = self._load()
+        if asr is None:
+            return {}
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            sf.write(path, audio.reshape(-1), sr)
+            kwargs = transcribe_request_kwargs(asr, {"language": language, "vad_filter": False})
+            return asr.transcribe(path, word_timestamps=True, **kwargs)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def apply(self, audio_out, sr, text, *, line_lang, dub_lang, seg_id):
+        if not self.enabled or not isinstance(audio_out, torch.Tensor) or not (text or "").strip():
+            return audio_out
+        from services.tail_guard import guard_line
+
+        language = self._lang if line_lang == dub_lang else None
+        arr = audio_out.detach().to("cpu", torch.float32).numpy()
+        trimmed, cut = guard_line(arr, sr, text, lambda a, r: self._transcribe(a, r, language))
+        if cut is None:
+            return audio_out
+        self.cuts[str(seg_id)] = {"cut_at": cut.cut_at, "removed_s": cut.removed_s,
+                                  "removed_words": cut.removed_words}
+        logger.info("tail guard: line %s cut %.2fs after its last word (heard: %r)",
+                    seg_id, cut.removed_s, cut.removed_words[:60])
+        return torch.from_numpy(trimmed).to(audio_out.device, audio_out.dtype)
 
 def _validate_render_languages(backend, req, seg_ids, regen_only, spoken_texts):
     """Validate the final local render set, including repaired cache misses."""
@@ -796,7 +981,21 @@ async def dub_generate(job_id: str, req: DubRequest):
         # "consistent" pick once per speaker and hands the SAME reference to
         # every segment of that speaker for the whole run.
         voice_match = (req.voice_match or "per_line").lower()
+        # Forwarded only to engines that voice it (Drama 3's accent tag).
+        _dialect_kw = (
+            {"dialect": req.dialect}
+            if req.dialect and getattr(backend, "accepts_dialect", False) else {}
+        )
         _consistent_ref_memo: dict = {}
+        # Cut what the engine says after each line's last word (#3129).
+        _tail_guard = _TailGuard(backend, lang_code)
+        # Takes picked in dub review (#3129): a line's own seed replaces its
+        # speaker's, so the final render reproduces the chosen take.
+        _line_seeds = {
+            str(seg_ids[i]): seg.seed
+            for i, seg in enumerate(req.segments)
+            if i < len(seg_ids) and getattr(seg, "seed", None) is not None
+        }
         # Strategy-transition guard: concise, stretch_video and smart_fit all
         # re-mix *natural-rate* per-segment WAVs. If the previous run used
         # strict_slot, the on-disk WAVs are slot-squeezed ("slotted") — the
@@ -936,6 +1135,7 @@ async def dub_generate(job_id: str, req: DubRequest):
                 "own_mastering": bool(getattr(backend, "applies_own_mastering", False)),
                 "track_lang": lang_code,
                 "voice_match": voice_match,
+                "tail_guard": _tail_guard.enabled,
                 "ref_sha256": ref_hash,
                 # The saved audio carries (or lacks) the provenance mark and
                 # the mastering/effect chain it was rendered with (#1169).
@@ -950,7 +1150,7 @@ async def dub_generate(job_id: str, req: DubRequest):
                     for field in (
                         "text", "language", "ref_text", "instruct", "duration",
                         "num_step", "guidance_scale", "speed", "denoise",
-                        "postprocess_output", "effect_preset", "seed",
+                        "postprocess_output", "effect_preset", "seed", "dialect",
                     )
                 },
             })
@@ -1036,6 +1236,8 @@ async def dub_generate(job_id: str, req: DubRequest):
                 "speed": segment.speed,
                 "direction": segment.direction,
                 "effect_preset": segment.effect_preset,
+                # A picked take changes the audio (#3129).
+                "seed": getattr(segment, "seed", None),
             }, track_lang=lang_code, voice_match=voice_match)
 
         for i, seg in enumerate(req.segments):
@@ -1153,9 +1355,15 @@ async def dub_generate(job_id: str, req: DubRequest):
                 # Callers pass this render's once-prepared speech, including
                 # native-batch preparation and OOM retries.
                 effective_seg_id = seg_id if current_seg_id is None else current_seg_id
+                # The dub's dialect belongs to its language: a line overriding
+                # the target language never gets that accent.
+                line_dialect_kw = _dialect_kw if lang == req.language else {}
                 ref_audio = None
                 ref_text = None
                 used_seed = None
+                # Which auto-cloned speaker this line voices (engines that
+                # flip accent between draws get one seed per speaker).
+                clone_speaker = None
                 # Per-segment refs are a distinct file per segment, each used
                 # exactly once in this render — telling the prompt cache to
                 # store them would evict the per-speaker / locked-profile
@@ -1170,93 +1378,15 @@ async def dub_generate(job_id: str, req: DubRequest):
                 # collide with persistent voice_profiles.id values.
                 # Wave 3.2: a per-segment clone ref (cut from this line's own
                 # source audio) takes precedence over the per-speaker clone.
-                if profile_id and profile_id.startswith("auto-seg:"):
-                    sid = profile_id[len("auto-seg:"):]
-                    info = (job.get("segment_clones") or {}).get(sid)
-                    # voice_match="consistent": an auto-seg binding to the
-                    # segment's OWN id is the server default from prepare —
-                    # heuristic diarization skips speaker-clone extraction, so
-                    # every long line gets `auto-seg:{its own id}` (see
-                    # dub_core's assignment loop). That's not a user choice
-                    # (the Voice dropdown can't even render auto-seg ids), so
-                    # swap it for the speaker's ONE consistent reference. A
-                    # CROSS binding (sid != this segment) can only come from an
-                    # explicit request — honour its clip unchanged.
-                    _consistent_alt = None
-                    if voice_match == "consistent" and sid == str(effective_seg_id):
-                        _spk_key = _speaker_key_for_segment(job, sid)
-                        if _spk_key:
-                            _consistent_alt = resolve_consistent_ref(
-                                job, _spk_key, _consistent_ref_memo
-                            )
-                    if _consistent_alt:
-                        ref_audio = _consistent_alt.get("ref_audio")
-                        ref_text = _consistent_alt.get("ref_text")
-                        # Shared by every segment of the speaker → multi-use;
-                        # keep it warm in the prompt cache (#1132 semantics).
-                    elif info:
-                        ref_audio = info.get("ref_audio")
-                        ref_text = info.get("ref_text")
-                        ref_single_use = True
-                    profile_id = None  # prevent the voice_profiles lookup below
-
-                elif profile_id and profile_id.startswith("auto:"):
-                    key = profile_id[len("auto:"):]
-                    if voice_match == "consistent":
-                        # ONE reference per speaker for the whole dub: the
-                        # pooled per-speaker clone, else the deterministic
-                        # segment-clip pick (heuristic-diarized jobs have no
-                        # speaker_clones at all — the key case). Multi-use by
-                        # construction → ref_single_use stays False so the
-                        # prompt cache keeps it warm across segments (#1132).
-                        auto = resolve_consistent_ref(job, key, _consistent_ref_memo)
-                        if auto:
-                            ref_audio = auto.get("ref_audio")
-                            ref_text = auto.get("ref_text")
-                    else:
-                        # per_line (DEFAULT) — #486: an `auto:{speaker}`
-                        # binding still prefers THIS segment's own per-segment
-                        # ref when one exists (cut from this line's source
-                        # audio → matches its prosody), falling back to the
-                        # per-speaker clone otherwise. This keeps the Wave 3.2
-                        # per-segment-ref quality win while letting every
-                        # segment carry the UI-visible `auto:` id the dub
-                        # editor's Voice dropdown can actually render ("From
-                        # Video → Speaker N"). `seg_id` is closed over from
-                        # the per-segment loop below.
-                        segment_speaker_key = _speaker_key_for_segment(
-                            job, effective_seg_id
-                        )
-                        # Legacy jobs may not persist diarized segment rows.
-                        # Preserve their established per-line preference; only
-                        # suppress it when current metadata proves the user
-                        # explicitly selected a different speaker.
-                        selected_is_segment_speaker = (
-                            segment_speaker_key is None or segment_speaker_key == key
-                        )
-                        seg_ref = (
-                            (job.get("segment_clones") or {}).get(str(effective_seg_id))
-                            if selected_is_segment_speaker
-                            else None
-                        )
-                        if _ref_within_limit(seg_ref):
-                            ref_audio = seg_ref.get("ref_audio")
-                            ref_text = seg_ref.get("ref_text")
-                            ref_single_use = True
-                        else:
-                            auto = _find_speaker_clone(
-                                job.get("speaker_clones") or {}, key
-                            )
-                            if not _ref_within_limit(auto):
-                                # Short lines may have no line-specific clip.
-                                # Reuse this speaker's best source instead of
-                                # silently reverting to the engine default.
-                                auto = resolve_consistent_ref(
-                                    job, key, _consistent_ref_memo
-                                )
-                            if auto:
-                                ref_audio = auto.get("ref_audio")
-                                ref_text = auto.get("ref_text")
+                # Auto-clones from the source video (`auto:` / `auto-seg:`): the
+                # same resolution the take generator uses (resolve_auto_reference).
+                auto_ref = resolve_auto_reference(
+                    job, profile_id, effective_seg_id, voice_match, _consistent_ref_memo,
+                )
+                if auto_ref is not None:
+                    ref_audio, ref_text = auto_ref.ref_audio, auto_ref.ref_text
+                    ref_single_use = auto_ref.single_use
+                    clone_speaker = auto_ref.speaker
                     profile_id = None  # prevent the voice_profiles lookup below
 
                 if profile_id:
@@ -1289,6 +1419,15 @@ async def dub_generate(job_id: str, req: DubRequest):
                                 _vd = None
                             instruct_str = heal_design_instruct(row["instruct"], _vd)
 
+                line_seed = _line_seeds.get(str(effective_seg_id))
+                if line_seed is not None and clone_speaker:
+                    used_seed = line_seed
+                elif (
+                    used_seed is None and clone_speaker
+                    and getattr(backend, "seeds_cloned_speakers", False)
+                ):
+                    used_seed = speaker_seed(clone_speaker)
+
                 if used_seed is not None and not prepare_only:
                     torch.manual_seed(used_seed)
 
@@ -1314,6 +1453,7 @@ async def dub_generate(job_id: str, req: DubRequest):
                         "postprocess_output": _job_postprocess,
                         "effect_preset": effect_preset or "broadcast",
                         "seed": used_seed,
+                        **line_dialect_kw,
                     }
 
                 try:
@@ -1327,8 +1467,13 @@ async def dub_generate(job_id: str, req: DubRequest):
                         duration=dur_s, num_step=nstep, guidance_scale=cfg,
                         speed=spd, denoise=True, postprocess_output=_job_postprocess,
                         **seed_engine_call(used_seed, backend),
+                        **line_dialect_kw,
                     )
                     sr = backend.sample_rate
+                    audio_out = _tail_guard.apply(
+                        audio_out, sr, text, line_lang=lang, dub_lang=req.language,
+                        seg_id=effective_seg_id,
+                    )
 
                     # Apply per-segment DSP effect preset (default: broadcast)
                     seg_effect_preset = effect_preset or "broadcast"
@@ -1371,6 +1516,7 @@ async def dub_generate(job_id: str, req: DubRequest):
                             duration=dur_s, num_step=retry_steps, guidance_scale=cfg,
                             speed=spd, denoise=True, postprocess_output=_job_postprocess,
                             **seed_engine_call(used_seed, backend),
+                            **line_dialect_kw,
                         )
                         sr = backend.sample_rate
 
@@ -2183,7 +2329,7 @@ async def dub_generate(job_id: str, req: DubRequest):
 # The frontend calls this when the user edits a segment's text/instruct
 # and wants to hear the result immediately.
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from fastapi.responses import Response
 import io
@@ -2201,6 +2347,8 @@ class SegmentPreviewRequest(BaseModel):
     profile_id: Optional[str] = None
     speed: float = 1.0
     duration: Optional[float] = None
+    # Same as DubRequest.dialect: the preview carries the dub's accent.
+    dialect: Optional[str] = Field(default=None, max_length=35)
 
 
 @router.post("/dub/preview-segment/{job_id}")
@@ -2237,11 +2385,16 @@ async def preview_segment(job_id: str, req: SegmentPreviewRequest):
             return torch.zeros((1, 1))
         ref_audio = None
         ref_text = None
+        clone_seed = None
 
         # Resolve profile / auto-clone
         pid = req.profile_id
         if pid and pid.startswith("auto:"):
             key = pid[len("auto:"):]
+            if getattr(backend, "seeds_cloned_speakers", False):
+                # Same per-speaker seed as the full render, so the preview
+                # carries the accent the dub will.
+                clone_seed = speaker_seed(key)
             info = None
             if (
                 req.segment_id is not None
@@ -2289,6 +2442,11 @@ async def preview_segment(job_id: str, req: SegmentPreviewRequest):
             speed=req.speed,
             denoise=True,
             postprocess_output=True,
+            **seed_engine_call(clone_seed, backend),
+            **(
+                {"dialect": req.dialect}
+                if req.dialect and getattr(backend, "accepts_dialect", False) else {}
+            ),
         )
         if not getattr(backend, "applies_own_mastering", False):
             audio_out = apply_mastering(audio_out, sample_rate=backend.sample_rate)
@@ -2319,3 +2477,154 @@ async def preview_segment(job_id: str, req: SegmentPreviewRequest):
             "X-Audio-Duration": str(round(audio_tensor.shape[-1] / sr, 2)),
         },
     )
+
+
+# ── Takes for dub review (#3129) ────────────────────────────────────────────
+#
+# A line that came out wrong (accent, intonation, a stray syllable) gets a few
+# alternative takes to pick from. Each take is voiced exactly as the final
+# render voices the line (resolve_auto_reference, the direction's tags, the
+# dialect's accent, the tail guard, the same mastering), differing only in its
+# seed. Picking a take stores that seed on the line (DubSegment.seed); the
+# next render of the line reproduces it.
+
+_TAKE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
+
+
+class TakesRequest(BaseModel):
+    segment_id: str = Field(min_length=1, max_length=120)
+    text: str = Field(max_length=5000)
+    language: str = "Auto"
+    language_code: str = "und"
+    dialect: Optional[str] = Field(default=None, max_length=35)
+    profile_id: str = Field(min_length=1, max_length=300)
+    instruct: Optional[str] = Field(default=None, max_length=2000)
+    direction: Optional[str] = Field(default=None, max_length=2000)
+    voice_match: str = "consistent"
+    count: int = Field(default=3, ge=1, le=5)
+
+
+def _takes_dir(job_id: str, segment_id: str) -> str:
+    """``<job>/takes/<segment>``; 400 for ids that could leave the job folder."""
+    if not _TAKE_ID.match(segment_id) or ".." in segment_id:
+        raise HTTPException(status_code=400, detail="Invalid segment id")
+    job_dir = contained_join(DUB_DIR, job_id)
+    path = contained_join(job_dir, os.path.join("takes", segment_id.replace(":", "_"))) if job_dir else None
+    if not path or os.path.normpath(job_dir) == os.path.normpath(path):
+        raise HTTPException(status_code=400, detail="Invalid job or segment id")
+    return path
+
+
+def _line_instruct(instruct: Optional[str], direction: Optional[str]) -> Optional[str]:
+    """The render's instruct for a line: its instruct plus its direction's prompt."""
+    if direction and direction.strip():
+        try:
+            from services.director import parse as _parse_direction
+
+            extra = _parse_direction(direction).instruct_prompt()
+            if extra:
+                instruct = f"{instruct}, {extra}" if instruct else extra
+        except Exception as error:  # noqa: BLE001 — same tolerance as the render
+            logger.debug("take direction parse skipped: %s", error)
+    return instruct or None
+
+
+@router.post("/dub/takes/{job_id}")
+@consumer_generation
+async def generate_takes(job_id: str, req: TakesRequest):
+    """Voice one line ``count`` times with new seeds; return the takes to pick from."""
+    import secrets
+
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    voice_match = (req.voice_match or "consistent").lower()
+    auto_ref = resolve_auto_reference(job, req.profile_id, req.segment_id, voice_match)
+    if auto_ref is None or not auto_ref.ref_audio:
+        raise HTTPException(
+            status_code=400,
+            detail="Takes are available for voices cloned from the video.",
+        )
+    try:
+        backend = await resolve_generation_backend(require_cloning=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    out_dir = _takes_dir(job_id, req.segment_id)
+    lang = req.language if req.language != "Auto" else None
+    from services.pronunciation import prepare_speech_text
+
+    spoken_text = await asyncio.to_thread(
+        prepare_speech_text, req.text, lang, profile_id=req.profile_id,
+    )
+    if not spoken_text.strip():
+        raise HTTPException(status_code=400, detail="The line has no text to voice.")
+    instruct = _line_instruct(req.instruct, req.direction)
+    dialect_kw = (
+        {"dialect": req.dialect}
+        if req.dialect and getattr(backend, "accepts_dialect", False) else {}
+    )
+    seeds: list[int] = []
+    while len(seeds) < req.count:
+        seed = secrets.randbelow(2**31)
+        if seed not in seeds:
+            seeds.append(seed)
+    guard = _TailGuard(backend, req.language_code)
+    ref_audio = warn_if_ref_missing(
+        auto_ref.ref_audio, job_id=job_id, seg_id=req.segment_id, where="dub takes",
+    )
+
+    def _take(seed: int):
+        audio = backend.generate(
+            text=spoken_text, language=lang,
+            ref_audio=ref_audio, ref_text=auto_ref.ref_text,
+            cache_ref=True,
+            instruct=instruct,
+            duration=None, num_step=8, guidance_scale=2.0, speed=1.0,
+            denoise=True, postprocess_output=True,
+            **seed_engine_call(seed, backend),
+            **dialect_kw,
+        )
+        sr = backend.sample_rate
+        audio = guard.apply(audio, sr, spoken_text, line_lang=lang, dub_lang=lang,
+                            seg_id=req.segment_id)
+        if not getattr(backend, "applies_own_mastering", False):
+            audio = apply_mastering(audio, sample_rate=sr)
+        chain = get_effect_chain("broadcast")
+        if chain:
+            audio = apply_effects_chain(audio, sample_rate=sr, chain=chain)
+        audio = normalize_audio(audio, target_dBFS=-2.0)
+        return mark_synthetic(audio, sr, context="dub_generate.takes")
+
+    from services.model_manager import generate_timeout_s
+
+    os.makedirs(out_dir, exist_ok=True)
+    takes = []
+    for seed in seeds:
+        audio = await run_on_gpu_pool_guarded(
+            lambda s=seed: _take(s), what="Dub take generate",
+            timeout=generate_timeout_s(spoken_text, engine=backend),
+        )
+        path = os.path.join(out_dir, f"{seed}.wav")
+        _safe_torchaudio_save(path, audio, backend.sample_rate)
+        cut = guard.cuts.get(str(req.segment_id))
+        takes.append({
+            "seed": seed,
+            "url": f"/dub/takes/{job_id}/{req.segment_id}/{seed}.wav",
+            "duration": round(audio.shape[-1] / backend.sample_rate, 2),
+            "tail_cut_s": cut["removed_s"] if cut else 0.0,
+        })
+        guard.cuts.pop(str(req.segment_id), None)
+    return {"segment_id": req.segment_id, "takes": takes}
+
+
+@router.get("/dub/takes/{job_id}/{segment_id}/{name}")
+async def get_take(job_id: str, segment_id: str, name: str):
+    """Serve one generated take."""
+    from fastapi.responses import FileResponse
+
+    if not re.fullmatch(r"\d{1,10}\.wav", name):
+        raise HTTPException(status_code=400, detail="Invalid take")
+    path = contained_join(_takes_dir(job_id, segment_id), name)
+    if not path or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Take not found")
+    return FileResponse(path, media_type="audio/wav")

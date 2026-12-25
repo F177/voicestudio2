@@ -120,6 +120,17 @@ it('restores generation choices and timing needed by resumed exports', () => {
   ).toMatchObject({ timingStrategy: 'strict_slot', voiceMatch: 'per_line' });
 });
 
+it('keeps a saved per-line choice while fresh sessions default to consistent voices', async () => {
+  const { DUB_SESSION_DEFAULTS } = await import('./dub-session');
+  expect(DUB_SESSION_DEFAULTS.voiceMatch).toBe('consistent');
+  expect(
+    restoreDubDraft(
+      JSON.stringify({ ...DUB_SESSION_DEFAULTS, voiceMatch: 'per_line' }),
+      DUB_SESSION_DEFAULTS,
+    ),
+  ).toMatchObject({ voiceMatch: 'per_line' });
+});
+
 it('offers explicit transcription retry after reload without a task ID', () => {
   expect(
     restoreDubDraft(
@@ -365,4 +376,31 @@ it('keeps a healthy restored language clear when an empty saved error map overri
   ).segments[0];
   expect(getDubTranslationError(restored, 'fr')).toBeUndefined();
   expect(getDubTranslationError(restored, 'de')).toBeUndefined();
+});
+it('keeps valid review state and picked takes, drops malformed ones (#3129)', () => {
+  const result = restoreDubDraft(
+    JSON.stringify({
+      ...defaults,
+      jobId: 'job',
+      segments: [
+        {
+          id: '1',
+          start: 0,
+          end: 2,
+          text: 'a',
+          seed: 42,
+          review: { transcript: true, dub: 'yes' },
+        },
+        { id: '2', start: 2, end: 3, text: 'b', seed: -1, review: 'done' },
+        { id: '3', start: 3, end: 4, text: 'c', seed: 2 ** 31, review: { dub: true } },
+      ],
+    }),
+    defaults,
+  );
+  expect(result.segments[0]).toMatchObject({ seed: 42, review: { transcript: true } });
+  expect(result.segments[0].review?.dub).toBeUndefined();
+  expect(result.segments[1].seed).toBeUndefined();
+  expect(result.segments[1].review).toBeUndefined();
+  expect(result.segments[2].seed).toBeUndefined();
+  expect(result.segments[2].review).toEqual({ transcript: undefined, dub: true });
 });

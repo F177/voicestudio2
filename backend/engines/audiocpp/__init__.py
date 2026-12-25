@@ -32,6 +32,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 
 # Used only for stream constants; spawn_owned performs the process launch.
@@ -82,9 +83,9 @@ def _cpu_thread_count() -> int:
     return min(16, max(1, cores or os.cpu_count() or 1))
 
 
-def _device_min_vram_gb(device) -> float:
+def _device_min_vram_gb(device, floor_gb: float = 6.0) -> float:
     """Dedicated-memory comfort floor for one discovered native device."""
-    return 6.0 if (
+    return floor_gb if (
         device
         and device.kind == "GPU"
         and (
@@ -98,12 +99,27 @@ def build_server_config(
     *, model_id: str, family: str, model_path: str, port: int,
     backend: str = "cpu", device: int = 0,
     execution_target: str | None = None,
+    session_options: dict[str, str] | None = None,
+    default_request_options: dict[str, str] | None = None,
 ) -> dict:
     """``server.json`` dict for the managed ``audiocpp_server``.
 
     ``lazy_load`` defers the ~4.73 GiB GGUF load to the first generate;
     ``max_loaded_models: 1`` bounds residency to the one model we serve.
+    ``session_options`` (``<family>.<option>`` keys) apply when the model
+    loads; ``default_request_options`` fill any option a request omits.
     """
+    model: dict[str, Any] = {
+        "id": model_id,
+        "family": family,
+        "path": model_path,
+        "task": "tts",
+        "mode": "offline",
+    }
+    if session_options:
+        model["session_options"] = dict(session_options)
+    if default_request_options:
+        model["default_request_options"] = dict(default_request_options)
     return {
         "host": "127.0.0.1",
         "port": port,
@@ -115,15 +131,7 @@ def build_server_config(
         if (execution_target or backend) == "cpu" else 1,
         "lazy_load": True,
         "max_loaded_models": 1,
-        "models": [
-            {
-                "id": model_id,
-                "family": family,
-                "path": model_path,
-                "task": "tts",
-                "mode": "offline",
-            }
-        ],
+        "models": [model],
     }
 
 
@@ -208,6 +216,21 @@ class AudioCPPBackend(TTSBackend):
     #: audio.cpp model package this engine serves (bootstrap.ModelPackage).
     #: Resolved lazily so importing this module never imports bootstrap.
     _package_name = "BREEZE"
+    #: Dedicated GPU memory below which the routing note warns (GiB).
+    _GPU_MIN_VRAM_GB = 6.0
+    #: What "holds a model" means for model_lifecycle's inventory and global
+    #: unload. The weights live in the managed native server, not in a Python
+    #: attribute, so without this the server (up to ~24 GB for Drama 3) was
+    #: invisible to Model Settings and survived "Unload all".
+    _MODEL_ATTRS = ("_proc",)
+
+    def _server_model_options(self, selection) -> tuple[dict[str, str], dict[str, str]]:
+        """``(session_options, default_request_options)`` for server.json.
+
+        Breeze-TTS-2 and dots.tts run on upstream defaults; families with
+        memory placement or sampling contracts override this hook.
+        """
+        return {}, {}
 
     @classmethod
     def _package(cls):
@@ -265,7 +288,7 @@ class AudioCPPBackend(TTSBackend):
             }
         selected = selection.device
         accelerated = selected.target != "cpu"
-        min_vram_gb = _device_min_vram_gb(selected)
+        min_vram_gb = _device_min_vram_gb(selected, cls._GPU_MIN_VRAM_GB)
         dedicated = min_vram_gb > 0
         reason = selection.fallback_reason
         if accelerated and dedicated and reason is None:
@@ -336,6 +359,7 @@ class AudioCPPBackend(TTSBackend):
             # /v1/models to prove this is the child configured by this process,
             # not an unrelated listener that pre-bound the loopback port.
             self._server_model_id = f"{package.model_id}-{secrets.token_hex(16)}"
+            session_options, request_defaults = self._server_model_options(selection)
             config = build_server_config(
                 model_id=self._server_model_id,
                 family=package.family,
@@ -344,6 +368,8 @@ class AudioCPPBackend(TTSBackend):
                 backend=selection.device.backend,
                 device=selection.device.index,
                 execution_target=selection.device.target,
+                session_options=session_options,
+                default_request_options=request_defaults,
             )
             self._selection = selection
             self._device = selection.device.target
@@ -539,7 +565,7 @@ class AudioCPPBackend(TTSBackend):
         with self._lock:
             self._ensure_loaded()
             selected = self._selection.device if self._selection else None
-            min_vram_gb = _device_min_vram_gb(selected)
+            min_vram_gb = _device_min_vram_gb(selected, self._GPU_MIN_VRAM_GB)
             request_budget = generate_timeout_s(
                 text,
                 execution_device=selected.target if selected else "cpu",
@@ -648,11 +674,252 @@ class AudioCPPDotsBackend(AudioCPPBackend):
         return None, self._DEFAULT_GUIDANCE_SCALE
 
 
+#: Engine id of the Fish Audio Drama 3 package (#3129).
+DRAMA3_ENGINE_ID = "audiocpp-drama3"
+
+#: Drama 3 has 40 routed-expert layers; offloading all of them keeps only the
+#: dense backbone, audio tower and codec on the GPU.
+_DRAMA3_EXPERT_LAYERS = 40
+#: Context the converter validated with (tokens of text + reference + speech).
+_DRAMA3_DEFAULT_CONTEXT = 8192
+
+
+def drama3_cpu_expert_layers(vram_gb: float) -> int:
+    """Routed-expert layers to keep on the CPU for ``vram_gb`` of GPU memory.
+
+    Starting points from the audio.cpp ``fish_drama3`` guide for the default
+    Q4_K-experts package (24 layers at 16 GB, 4 at 24 GB). A 46 GB A40 runs it
+    fully resident at ~22.3 GB peak with an 8192-token context, so 32 GB and
+    up offloads nothing. Unknown memory (0) offloads everything: slower, but
+    it cannot exhaust a small card.
+    """
+    if vram_gb >= 32:
+        return 0
+    if vram_gb >= 22:
+        return 4
+    if vram_gb >= 14:
+        return 24
+    return _DRAMA3_EXPERT_LAYERS
+
+
+#: Director taxonomy words (services.director) → Drama 3 inline tags. Only
+#: tags that passed scripts/drama3_tag_test.py are used: every one kept all
+#: words of a Portuguese line, with no runaway reaction, across two seeds.
+_DRAMA3_NONVERBAL = {"laughing": "[laughs]", "sighing": "[sighs]"}
+#: Delivery/emotion, highest priority first: one is applied per line, so a
+#: whisper is never also "excited" and lines are not over-acted.
+_DRAMA3_DELIVERY = (
+    ("whispered", "[whispering]"),
+    ("shouting", "[shouting]"),
+    ("announcing", "[shouting]"),
+    ("projected", "[shouting]"),
+    ("angry", "[angry]"),
+    ("sad", "[sad]"),
+    ("surprised", "[surprised]"),
+    ("sarcastic", "[sarcastic]"),
+    ("excited", "[excited]"),
+    ("frantic", "[excited]"),
+    ("urgent", "[excited]"),
+    ("energetic", "[excited]"),
+    ("happy", "[happy]"),
+)
+_TAG_RE = re.compile(r"\[[a-z][a-z _-]{1,30}\]", re.IGNORECASE)
+
+
+#: Emotions whose voicing depends on intent/intensity (see _nuanced_tag).
+_NUANCED = {"angry", "sad", "fearful", "surprised"}
+
+
+def _nuanced_tag(words: set[str]) -> tuple[bool, str | None]:
+    """(handled, tag) for emotions that need intent/intensity.
+
+    Measured with scripts/drama3_tag_test.py --set nuance (emotion2vec on the
+    renders): Drama 3 does not grade anger — [slightly angry], [mock angry],
+    [playfully angry] and [very angry] all render as full anger — while
+    [teasing] turns an angry line into good-natured needling (happy 0.98,
+    angry 0.00) and an angry *text* already reads angry with no tag (0.95).
+    So performed anger becomes [teasing], light anger gets no tag, and only
+    sincere medium/strong anger gets [angry].
+    """
+    intent = next((w for w in ("playful", "teasing", "sarcastic", "sincere") if w in words), None)
+    light = "light" in words
+    if "angry" in words:
+        if intent in ("playful", "teasing"):
+            return True, "[teasing]"
+        if intent == "sarcastic":
+            return True, "[sarcastic]"
+        return True, None if light else "[angry]"
+    for emotion in ("sad", "fearful", "surprised"):
+        if emotion in words:
+            if intent in ("playful", "teasing"):
+                return True, "[playful]"
+            if intent == "sarcastic":
+                return True, "[sarcastic]"
+            if light or emotion == "fearful":  # [fearful] was never validated
+                return True, None
+            return True, f"[{emotion}]"
+    return False, None
+
+
+def drama3_tags(instruct: str | None) -> list[str]:
+    """Inline tags for a line from its direction words (at most two:
+    one non-verbal sound, then one delivery/emotion)."""
+    words = {w.strip().lower() for w in re.split(r"[,;/]", instruct or "") if w.strip()}
+    tags = [tag for word, tag in _DRAMA3_NONVERBAL.items() if word in words][:1]
+    # Whisper/shout are physical deliveries and win over any emotion.
+    for word, tag in _DRAMA3_DELIVERY[:4]:
+        if word in words:
+            return tags + [tag]
+    if words & _NUANCED:
+        _handled, tag = _nuanced_tag(words)
+        return tags + ([tag] if tag else [])
+    for word, tag in _DRAMA3_DELIVERY:
+        if word in words:
+            tags.append(tag)
+            break
+    return tags
+
+
+#: Target dialect (BCP-47, lower case) → accent tag. A clone of an English
+#: speaker reads Portuguese with that speaker's American accent whatever the
+#: seed; the tag gives it a Brazilian one and keeps every word
+#: (scripts/drama3_tag_test.py --set accent, 2-chairs comedian, two seeds).
+_DRAMA3_ACCENT = {"pt-br": "[Brazilian accent]"}
+
+
+def drama3_accent_tag(dialect: str | None) -> str | None:
+    return _DRAMA3_ACCENT.get((dialect or "").strip().replace("_", "-").lower())
+
+
+def apply_drama3_tags(text: str, instruct: str | None, dialect: str | None = None) -> str:
+    """Prefix the line with its tags unless the text already carries tags
+    (hand-placed ones, e.g. a ``[laughs]`` mid-sentence, win). The dialect's
+    accent tag always leads, hand-placed tags or not."""
+    tagged = text
+    if not _TAG_RE.search(text or ""):
+        tags = drama3_tags(instruct)
+        tagged = f"{' '.join(tags)} {text}" if tags else text
+    accent = drama3_accent_tag(dialect)
+    if accent and accent.lower() not in (text or "").lower():
+        tagged = f"{accent} {tagged}"
+    return tagged
+
+
+def _env_int(name: str, *, minimum: int, maximum: int) -> int | None:
+    """Validated integer env override, or None when unset/invalid."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring %s=%r: not an integer.", name, raw)
+        return None
+    if not minimum <= value <= maximum:
+        logger.warning("Ignoring %s=%r: outside %d-%d.", name, raw, minimum, maximum)
+        return None
+    return value
+
+
+class AudioCPPDrama3Backend(AudioCPPBackend):
+    """Fish Audio Drama 3 (``fish_drama3``) on the managed audio.cpp runtime.
+
+    A 40-layer hybrid attention/MoE model (256 experts, 8 active) with the
+    Fish DAC codec: expressive multilingual speech and zero-shot cloning from a
+    reference clip plus its transcript. The default Q4_K package is ~23 GB on
+    disk; on GPUs below 32 GB its routed experts are partly offloaded to system
+    RAM (``fish_drama3.cpu_expert_layers``), trading speed for fit.
+
+    Built with Fish Audio. Weights: Fish Audio Community License 1.0 — free for
+    research/non-commercial use, commercial use only under USD 500k annual
+    revenue, never as a self-serve hosted TTS service, and cloning a real
+    person's voice needs their consent.
+    """
+
+    id = DRAMA3_ENGINE_ID
+    display_name = (
+        "audio.cpp · Fish Audio Drama 3 (native GGUF, multilingual voice "
+        "cloning; ~23 GB; Fish Audio Community License — built with Fish Audio)"
+    )
+    supports_voice_design = False
+    _package_name = "DRAMA3"
+    #: Fish DAC decodes at 44.1 kHz (verified on the pinned V2 package).
+    _DEFAULT_SAMPLE_RATE = 44100
+    #: Below this the default package needs expert offload to fit.
+    _GPU_MIN_VRAM_GB = 16.0
+    # Drama 3 samples with temperature/top-p/top-k, not classifier-free
+    # guidance, and has no step count: explicit knobs 400 instead of no-ops.
+    supports_num_step = False
+    supports_guidance_scale = False
+    # Independent draws of one clone flip accent line to line (pt-BR ↔ pt-PT
+    # heard on the 2-chairs dub); one seed per speaker keeps them aligned.
+    seeds_cloned_speakers = True
+    # The target dialect becomes an accent tag (see drama3_accent_tag).
+    accepts_dialect = True
+    # 7 of 8 lines of a Drama 3 dub carried 0.3-0.9 s of voiced audio after
+    # their last word, heard as English word endings (#3129).
+    trims_generated_tail = True
+
+    @property
+    def supported_languages(self) -> list[str]:
+        # The model card declares "auto": language follows the text.
+        return ["multi"]
+
+    def _request_options(self, kw: dict, ref_audio) -> tuple[str | None, None]:
+        # Directions are voiced through inline tags (see generate); Drama 3
+        # has no instruction field and no voice-design mode.
+        return None, None
+
+    def generate(self, text: str, **kw):
+        """Voice the line's direction (emotion, whisper, laugh…) as inline
+        Drama 3 tags. Free-form voice design text is not a direction and is
+        not converted. A ``dialect`` with a known accent tag (pt-BR) adds it."""
+        if kw.get("description") and not kw.get("ref_audio"):
+            logger.info("audio.cpp Drama 3: voice design is not supported; ignoring the description.")
+        tagged = apply_drama3_tags(text, kw.get("instruct"), kw.pop("dialect", None))
+        if tagged != text:
+            logger.info("audio.cpp Drama 3: delivery tags %s", tagged[: len(tagged) - len(text)].strip())
+        return super().generate(tagged, **kw)
+
+    def _server_model_options(self, selection) -> tuple[dict[str, str], dict[str, str]]:
+        device = selection.device if selection else None
+        session: dict[str, str] = {
+            "fish_drama3.context_length": str(
+                _env_int(
+                    "OMNIVOICE_AUDIOCPP_DRAMA3_CONTEXT",
+                    minimum=1024, maximum=65536,
+                ) or _DRAMA3_DEFAULT_CONTEXT
+            ),
+        }
+        if device is not None and device.target != "cpu":
+            layers = _env_int(
+                "OMNIVOICE_AUDIOCPP_DRAMA3_CPU_EXPERT_LAYERS",
+                minimum=0, maximum=_DRAMA3_EXPERT_LAYERS,
+            )
+            if layers is None:
+                layers = drama3_cpu_expert_layers(
+                    selection.verified_vram_gb if selection else 0.0
+                )
+            session["fish_drama3.cpu_expert_layers"] = str(layers)
+            # Opt-in fused CUDA path; it can change sampled audio, so the
+            # validated host-sampling default stays unless asked for.
+            if (
+                device.backend == "cuda"
+                and os.environ.get("OMNIVOICE_AUDIOCPP_DRAMA3_CUDA_PERF", "").strip() == "1"
+            ):
+                session["fish_drama3.perf_mode"] = "cuda_perf"
+        logger.info("audio.cpp Drama 3 session options: %s", session)
+        return session, {}
+
+
 __all__ = [
     "DOTS_ENGINE_ID",
+    "DRAMA3_ENGINE_ID",
     "ENGINE_ID",
     "AudioCPPBackend",
     "AudioCPPDotsBackend",
+    "AudioCPPDrama3Backend",
+    "drama3_cpu_expert_layers",
     "build_server_config",
     "build_speech_payload",
     "decode_speech_json",

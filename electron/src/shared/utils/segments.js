@@ -32,6 +32,8 @@ export function segmentGenInputs(s) {
     target_lang: s.target_lang || undefined,
     direction: s.direction || undefined,
     effect_preset: s.effect_preset || undefined,
+    // The take picked in dub review (#3129); the render reproduces it.
+    seed: Number.isInteger(s.seed) ? s.seed : undefined,
   };
 }
 

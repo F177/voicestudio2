@@ -4317,5 +4317,31 @@
       "failed": "失败",
       "cancelled": "已取消"
     }
+  },
+  "dubReview": {
+    "title": "Review",
+    "stageTranscript": "1 · Lines & speakers",
+    "stageDub": "2 · Dub",
+    "dubNotReady": "Generate the dub first",
+    "progress": "{{done}} of {{total}} reviewed",
+    "suspiciousCount": "{{n}} to check first",
+    "next": "Next to review",
+    "allDone": "All reviewed",
+    "playOriginal": "Original",
+    "playDub": "Dub",
+    "takes": "3 takes",
+    "takesLoading": "Generating takes…",
+    "takesUnavailable": "Takes need a voice cloned from the video",
+    "takesHint": "Listen and pick the best take",
+    "takeLabel": "Take {{number}}",
+    "useTake": "Use this",
+    "takePicked": "picked take",
+    "reviewed": "Reviewed",
+    "reason": {
+      "translation": "translation",
+      "timing": "timing",
+      "speed": "sped up",
+      "recognition": "check words"
+    }
   }
 }

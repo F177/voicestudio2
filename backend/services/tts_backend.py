@@ -493,6 +493,23 @@ class TTSBackend(ABC):
     #: the reference voice. Read through :func:`rendered_dialects`.
     rendered_dialects: tuple[str, ...] = ()
 
+    #: True when the engine's accent and delivery drift between independently
+    #: sampled takes of one cloned voice (Fish Audio Drama 3 flips between
+    #: Brazilian and European Portuguese line to line, #3129). Dubbing then
+    #: gives each auto-cloned speaker one stable seed (:func:`speaker_seed`)
+    #: instead of a fresh draw per line. Requires ``supports_generation_seed``.
+    seeds_cloned_speakers: bool = False
+
+    #: True when ``generate()`` takes the dub's target ``dialect`` (BCP-47,
+    #: e.g. "pt-BR") and voices it itself — Drama 3 as an accent tag, #3129.
+    #: Callers forward ``dialect`` only to engines that set this.
+    accepts_dialect: bool = False
+
+    #: True when the engine sometimes keeps talking after the requested text
+    #: (a syllable or breath shaped like the reference). Dubbing then cuts each
+    #: line after its last recognised word (services.tail_guard, #3129).
+    trims_generated_tail: bool = False
+
     #: True bypasses ``apply_mastering()``: its high-pass filter and compressor
     #: target the default engine's 24 kHz cloned audio. Finished high-rate
     #: engines such as VoxCPM2 opt out to avoid damaging their studio output;
@@ -1739,6 +1756,14 @@ def backend_accepts_seed(backend) -> bool:
         getattr(backend, "supports_native_omnivoice_controls", False)
         or getattr(backend, "supports_generation_seed", False)
     )
+
+
+def speaker_seed(speaker_key: str) -> int:
+    """Stable 31-bit seed for one speaker of a dub (same key → same seed on
+    every run and host; ``hash()`` is salted per process, CRC32 is not)."""
+    import zlib
+
+    return zlib.crc32(f"speaker:{speaker_key}".encode("utf-8")) & 0x7FFFFFFF
 
 
 def seed_engine_call(seed, backend=None) -> dict:
@@ -4154,6 +4179,9 @@ _LAZY_REGISTRY: dict[str, tuple[str, str]] = {
     # dots.tts SOAR on the same managed audio.cpp runtime (#2665): native on
     # Windows too, unlike the venv `dots-tts` engine. Gated like `audiocpp`.
     "audiocpp-dots": ("engines.audiocpp", "AudioCPPDotsBackend"),
+    # Fish Audio Drama 3 (#3129) on the same runtime (fish_drama3 family,
+    # audio.cpp >= v0.9.3). Gated like `audiocpp`; ~23 GB explicit install.
+    "audiocpp-drama3": ("engines.audiocpp", "AudioCPPDrama3Backend"),
     # Community CosyVoice.cpp GGUF server, explicitly installed and isolated.
     "cosyvoice-gguf": ("engines.cosyvoice_gguf", "CosyVoiceGGUFBackend"),
 }
@@ -4264,6 +4292,7 @@ _INSTALL_HINTS: dict[str, str] = {
     "ming-tts":      "git clone inclusionAI/Ming-3.0-tts + set OMNIVOICE_MING_TTS_DIR  (own Python 3.10 venv, transformers==4.46.3; 0.5B, ~3 GB weights auto-download; 7 langs zero-shot clone; NVIDIA CUDA only; MIT)",
     "audiocpp":     "download the matching audio.cpp v0.9.4 prebuilt + set OMNIVOICE_AUDIOCPP_BIN, then explicitly install Breeze-TTS-2 in Model Catalogue → Models  (native CPU/Vulkan/CUDA/Metal GGUF server, no Python; en+zh clone+design; ~4.73 GiB; weights research/non-commercial only)",
     "audiocpp-dots": "download the matching audio.cpp v0.9.4 prebuilt (Model Catalogue installs it) + explicitly install dots.tts SOAR in Model Catalogue → Models  (native CPU/Vulkan/CUDA/Metal GGUF on Windows, macOS and Linux; multilingual voice cloning; ~3 GB; Apache-2.0)",
+    "audiocpp-drama3": "download the matching audio.cpp v0.9.4 prebuilt (Model Catalogue installs it; on Linux older than glibc 2.43 build audiocpp_server from source and set OMNIVOICE_AUDIOCPP_BIN) + explicitly install Fish Audio Drama 3 in Model Catalogue → Models  (native CUDA/Vulkan/Metal/CPU GGUF; multilingual voice cloning; ~23 GB, 16 GB+ GPU recommended; Fish Audio Community License — free under USD 500k revenue, no hosted TTS service)",
     "cosyvoice-gguf": "Build Lourdle/cosyvoice.cpp at the documented pinned revision with Vulkan enabled; set OMNIVOICE_COSYVOICE_GGUF_DIR and install its GGUF/ONNX model assets from Model Catalogue (native Vulkan/CPU; no automatic runtime download).",
 }
 
@@ -4315,6 +4344,7 @@ _ENGINE_DOCS: dict[str, str] = {
     "pockettts":            "docs/engines/pockettts.md",
     "audiocpp":             "docs/engines/audio-cpp.md",
     "audiocpp-dots":        "docs/engines/audio-cpp.md",
+    "audiocpp-drama3":      "docs/engines/audio-cpp.md",
     "cosyvoice-gguf":       "docs/engines/cosyvoice-gguf.md",
     "qwen3-tts":            "docs/engines/mlx-audio.md",
 }

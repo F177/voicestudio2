@@ -20,7 +20,7 @@ import { tr } from '@/lib/i18n-text';
 import { describeDubTranslationError } from './translation-error';
 import { beginAppActivity } from '@/lib/app-activity';
 import { recordActionBreadcrumb } from '@/lib/report-breadcrumb';
-import { dialectWasIgnored } from '@shared/api/dialects';
+import { dialectMatchesLang, dialectWasIgnored } from '@shared/api/dialects';
 import { consumeTaskStream, type TaskEvent } from '@/lib/api/event-stream';
 import { publicFailureFromEvent, type PublicFailure } from '@/lib/api/failure';
 import {
@@ -113,6 +113,10 @@ export interface DubSegment {
   agent_generated_lang?: string;
   /** Every stored translation that still contains untouched Agent output. */
   agent_generated_langs?: string[];
+  /** Seed of the take picked in dub review; the render reproduces it (#3129). */
+  seed?: number;
+  /** Review passes the user checked this line in (#3129). */
+  review?: { transcript?: boolean; dub?: boolean };
 }
 export type DubTiming = 'concise' | 'smart_fit' | 'stretch_video' | 'strict_slot';
 export interface AsrModelMissing {
@@ -200,7 +204,10 @@ const initial: DubSession = {
   reflectPass: true,
   condenseSuggest: false,
   timingStrategy: 'strict_slot',
-  voiceMatch: 'per_line',
+  // One reference per speaker keeps each character's voice identity stable
+  // across a whole dub; per-line references drift between lines. A saved
+  // draft or project keeps the mode it was made with.
+  voiceMatch: 'consistent',
   fingerprintsByLang: {},
   jobId: null,
   taskId: null,
@@ -217,6 +224,8 @@ const initial: DubSession = {
   inputIssue: null,
   asrModelMissing: null,
 };
+/** Fresh-session defaults (read-only view for tests and resets). */
+export const DUB_SESSION_DEFAULTS: Readonly<DubSession> = initial;
 export const DUB_STOP_FAILED = 'DUB_STOP_FAILED';
 export const DUB_AGENT_UNAVAILABLE = 'DUB_AGENT_UNAVAILABLE';
 const AGENT_FIT_BLOCKING_ERRORS = new Set(['no-llm', 'fit-provider-failed']);
@@ -499,6 +508,8 @@ const QC_INVALIDATING_FIELDS = new Set([
   'direction',
   'start',
   'end',
+  // A picked take is new audio: its QC result no longer applies (#3129).
+  'seed',
 ]);
 const invalidateQc = (segment: DubSegment): DubSegment => {
   const next = { ...segment };
@@ -705,6 +716,39 @@ export function applyDubTranslationRows(targetCode: string, rows: PasteTranslati
       translations: { ...segment.translations, [targetCode]: text },
       translate_errors: Object.keys(errors).length ? errors : undefined,
     });
+  });
+  return changed ? commitSegmentEdit(next) : false;
+}
+
+/** Check or uncheck lines in a review pass (#3129). Not a content edit: QC
+ *  results and fingerprints stay. */
+export function setDubSegmentsReviewed(
+  ids: ReadonlySet<string>,
+  stage: 'transcript' | 'dub',
+  reviewed: boolean,
+) {
+  if (!ids.size) return false;
+  let changed = false;
+  const next = dubSession.state.segments.map((segment) => {
+    if (!ids.has(segment.id) || Boolean(segment.review?.[stage]) === reviewed) return segment;
+    changed = true;
+    const review = { ...segment.review, [stage]: reviewed || undefined };
+    if (!review.transcript && !review.dub) return { ...segment, review: undefined };
+    return { ...segment, review };
+  });
+  return changed ? commitSegmentEdit(next) : false;
+}
+
+/** Keep the take the user picked for a line (#3129): the next render of the
+ *  line uses its seed and reproduces that audio. `undefined` drops the pick. */
+export function setDubSegmentSeed(id: string, seed: number | undefined) {
+  const valid = seed === undefined || (Number.isInteger(seed) && seed >= 0 && seed < 2 ** 31);
+  if (!valid) return false;
+  let changed = false;
+  const next = dubSession.state.segments.map((segment) => {
+    if (segment.id !== id || segment.seed === seed) return segment;
+    changed = true;
+    return patchSegment(segment, { seed });
   });
   return changed ? commitSegmentEdit(next) : false;
 }
@@ -1694,6 +1738,10 @@ export async function generateDub(
               regen_only: regenOnly?.length ? regenOnly : null,
               language,
               language_code: languageCode,
+              // The accent the translation targeted (Drama 3 voices it, #3129).
+              dialect: dialectMatchesLang(current.dialect, languageCode)
+                ? current.dialect
+                : undefined,
               num_step: current.steps,
               guidance_scale: current.guidance ?? 2,
               speed: current.speed ?? 1,

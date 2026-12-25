@@ -7,6 +7,8 @@ export interface SegmentInput {
   direction?: string;
   effect_preset?: string;
   speaker_id?: string;
+  /** Seed of the take picked in dub review (#3129). */
+  seed?: number;
 }
 export function segmentGenInputs(segment: SegmentInput): Omit<SegmentInput, 'speaker_id'>;
 export function autoProfileId(speakerId: string): string;

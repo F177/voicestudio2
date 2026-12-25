@@ -30,6 +30,7 @@ from services.srt_parser import CUE_SOURCE_FIELDS, CUE_SOURCE_ID, vouch_cue_sour
 from services.dub_language import (
     DUB_SOURCE_LANG_CODES as _DUB_SOURCE_LANG_CODES,
     asr_source_language,
+    chunk_language_hint,
     detected_source_language as _detected_source_lang,
 )
 from services.model_manager import get_model, _gpu_pool, _cpu_pool, get_diarization_pipeline, offload_tts_for_asr, restore_tts_after_asr, should_preload_tts_asr, release_device_cache
@@ -48,6 +49,7 @@ from services.ffmpeg_utils import find_ffmpeg, local_inputs_only
 from services.model_acceptance import ModelLicenceNotAccepted
 from services.segmentation import (
     segment_transcript,
+    shift_timed_segments,
     assign_speakers_from_diarization,
     assign_speakers_from_turns,
     assign_speakers_heuristic,
@@ -1157,6 +1159,17 @@ def _align_to_speech(segments, audio, sr, separated_vocals) -> None:
         trim_segment_ends(segments, audio, sr, separated_vocals=separated_vocals)
     except Exception as e:
         logger.warning("end trimming skipped: %s", e)
+    if separated_vocals:
+        # Lines forced alignment skipped have evenly spread words: give them
+        # the real pauses so clean-up can cut them at sentence breaks (#3129).
+        try:
+            from services.segmentation import retime_estimated_words
+
+            retimed = retime_estimated_words(segments, audio, sr)
+            if retimed:
+                logger.info("re-timed estimated words on %d line(s) from the vocals", retimed)
+        except Exception as e:
+            logger.warning("estimated word re-timing skipped: %s", e)
 
 
 def _diarization_pipeline_checked():
@@ -1932,7 +1945,10 @@ async def dub_transcribe_stream(
             if len(chunk_arr) == 0:
                 continue
 
-            def _transcribe_chunk(arr=chunk_arr, offset=t0, local_sr=sr):
+            def _transcribe_chunk(arr=chunk_arr, offset=t0, local_sr=sr,
+                                  lang_hint=chunk_language_hint(
+                                      job.get("source_lang_override"), detected_lang),
+                                  on_vocals=asr_on_vocals):
                 """Transcribe with a supported language hint and shift times to the full audio."""
                 # Route through the active backend (WhisperX by default).
                 # Backends all take a file path, so write the chunk first.
@@ -1942,10 +1958,15 @@ async def dub_transcribe_stream(
                     try:
                         _safe_soundfile_write(tmp.name, arr, local_sr)
                         language = asr_source_language(
-                            job.get("source_lang_override"),
+                            lang_hint,
                             getattr(_asr_backend, "id", None),
                         )
-                        kwargs = transcribe_request_kwargs(_asr_backend, {"language": language or None})
+                        kwargs = transcribe_request_kwargs(_asr_backend, {
+                            "language": language or None,
+                            # Separated vocals need no VAD: it cost the
+                            # transcript its punctuation and short replies.
+                            "vad_filter": False if on_vocals else None,
+                        })
                         r = _asr_backend.transcribe(tmp.name, word_timestamps=True, **kwargs)
                     finally:
                         try: os.remove(tmp.name)
@@ -1965,7 +1986,15 @@ async def dub_transcribe_stream(
                         if spk is None or s0 is None or s1 is None:
                             continue
                         turns.append({"start": s0 + offset, "end": s1 + offset, "speaker": spk})
-                    return {"chunks": shifted, "language": r.get("language"), "speaker_turns": turns}
+                    # The ASR's own per-word times (#3129). Only `chunks` used to
+                    # pass through, so every word was spread evenly over its
+                    # Whisper segment: no real pauses for line cuts, speaker
+                    # re-splits or off-mic detection to work from. (One dict
+                    # literal: these are the chunk's ASR segments, not the job's
+                    # subtitles, which only replace_source_segments may write.)
+                    timed = shift_timed_segments(r.get("segments"), offset)
+                    return {"chunks": shifted, "language": r.get("language"), "speaker_turns": turns,
+                            **({"segments": timed} if timed else {})}
                 except Exception as exc:
                     # Keep diagnostics local and fixed-shape. In particular,
                     # CUDA OOM, a missing ffmpeg and a closed stdio pipe are
@@ -2454,6 +2483,30 @@ async def dub_transcribe_stream(
         # that transcript's segment ids and must not attach to this one's.
         commit: dict = {"segment_clones": {}, "speaker_clones": {}, "cast_sources": {}}
 
+        # Crowd work (#3129): an audience member's short off-mic reply lands in
+        # the comedian's line. Keep it in its own voice (copied into the bed)
+        # and out of the dub, before references are cut from these lines.
+        if asr_on_vocals:
+            try:
+                from services.offmic_speech import keep_offmic_replies
+
+                _base_bed = job.get("no_vocals_base_path") or job.get("no_vocals_path")
+                fut_offmic = loop.run_in_executor(
+                    _cpu_pool,
+                    lambda: keep_offmic_replies(
+                        final_segs,
+                        vocals_path=job.get("vocals_path"),
+                        base_bed=_base_bed,
+                        job_dir=_safe_job_dir(job_id),
+                    ),
+                )
+                async for _ping in _ping_while(fut_offmic):
+                    yield _ping
+                final_segs, _offmic_updates, _offmic = fut_offmic.result()
+                commit.update(_offmic_updates)
+            except Exception as e:  # noqa: BLE001 — an optional refinement
+                logger.warning("off-mic reply detection skipped: %s", e)
+
         def _ref_run_dir(fallback_dir: str) -> str:
             # One private folder per pass (see REFERENCE_RUNS_DIRNAME): an SRT
             # import landing mid-extraction keeps clips that this pass would
@@ -2476,7 +2529,13 @@ async def dub_transcribe_stream(
                 extract_speaker_clones,
             )
             from services import speaker_clone as _speaker_clone_mod
-            vocals_for_clone = job.get("vocals_path") or asr_audio_target
+            # Prefer the reverb-free speech (RoFormer chain) so clones are
+            # dry; the room is matched at mix time instead of baked in.
+            vocals_for_clone = (
+                job.get("vocals_dry_path")
+                if job.get("vocals_dry_path") and os.path.exists(job["vocals_dry_path"])
+                else job.get("vocals_path") or asr_audio_target
+            )
             clones = {}
             if labels_source == "heuristic":
                 # Clone-purity guard: heuristic labels are silence-gap

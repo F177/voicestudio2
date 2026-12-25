@@ -18,6 +18,7 @@ from typing import Annotated, BinaryIO, Optional
 
 from core.config import DUB_DIR
 from core.http_headers import content_disposition
+from services.dub_language import container_language_tag
 from core.logging_utils import log_safe
 from core.path_security import UnsafePath, portable_filename, resolve_within
 from core.tasks import task_manager
@@ -720,6 +721,7 @@ async def dub_download(
     dual: bool = Query(False, description="When burn_subs=1, render translated on top of italicised original."),
     karaoke: bool = Query(False, description="When burn_subs=1, burn a word-timed karaoke highlight (ASS) instead of line subtitles. Ignored when dual=1 (dual karaoke is unsupported — the line burn renders instead)."),
     out_format: str = Query("m4a", description="Audio-only jobs (#119): output container — wav, m4a, mp3, or flac. Ignored for video jobs."),
+    match_original: bool = Query(False, description="Match each dubbed voice to the original recording: per-speaker EQ, room reverb and per-line loudness (services.acoustic_match)."),
 ):
     # Strict allowlist on the path param BEFORE it reaches any filesystem
     # path or ffmpeg argv (export dir, retime work path, slice paths). Real
@@ -751,6 +753,23 @@ async def dub_download(
         }
         for key, value in filtered_tracks.items()
     }
+    if match_original and filtered_tracks:
+        vocals = _optional_dub_artifact(job.get("vocals_path"), job_id)
+        if vocals and vocals != _optional_dub_artifact(job.get("audio_path"), job_id):
+            from services import acoustic_match
+
+            match_dir = os.path.join(job_dir, "exports")
+            os.makedirs(match_dir, exist_ok=True)
+            for lang, info in filtered_tracks.items():
+                try:
+                    info["path"] = await asyncio.to_thread(
+                        acoustic_match.match_track, job, lang, info["path"], vocals, match_dir,
+                    )
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                    # The plain dub still exports; matching is an enhancement.
+                    logger.warning("Match-original skipped for %s/%s: %s", log_safe(job_id), lang, log_safe(exc))
+        else:
+            logger.info("Match-original needs separated vocals; exporting the plain dub for %s", log_safe(job_id))
 
     # A dub export should play the dub without requiring player-specific track
     # selection. Keep ``original`` as an explicit opt-in, but when callers omit
@@ -1025,8 +1044,9 @@ async def dub_download(
             video_reencode = True
 
     cmd += ["-map", video_map]
-    if include_original:
-        cmd += ["-map", "0:a:0"]
+    # The original audio is mapped AFTER the dub tracks (below): players that
+    # ignore the default flag play the first audio track, and three of six
+    # test dubs opened in English that way (#3129).
 
     # Smart Fit drift absorption, audio side: when the retimed video runs
     # longer than the fitted track (its tail passes through at 1.0× beyond
@@ -1060,6 +1080,9 @@ async def dub_download(
         for t in tracks_to_process:
             cmd += ["-map", f"{t['idx']}:a:0"]
 
+    if include_original:
+        cmd += ["-map", "0:a:0"]
+
     if filter_parts:
         cmd += ["-filter_complex", ";".join(filter_parts)]
 
@@ -1079,16 +1102,16 @@ async def dub_download(
     cmd += ["-c:a", "aac", "-b:a", "192k"]
 
     audio_stream_idx = 0
-    if include_original:
-        cmd += [f"-metadata:s:a:{audio_stream_idx}", "language=und", f"-metadata:s:a:{audio_stream_idx}", "title=Original"]
-        audio_stream_idx += 1
-
     for t in tracks_to_process:
         cmd += [
-            f"-metadata:s:a:{audio_stream_idx}", f"language={t['lang_code']}",
+            f"-metadata:s:a:{audio_stream_idx}", f"language={container_language_tag(t['lang_code'])}",
             f"-metadata:s:a:{audio_stream_idx}", f"title={t['info']['language']}"
         ]
         t["stream_idx"] = audio_stream_idx
+        audio_stream_idx += 1
+    original_idx = audio_stream_idx if include_original else None
+    if include_original:
+        cmd += [f"-metadata:s:a:{audio_stream_idx}", "language=und", f"-metadata:s:a:{audio_stream_idx}", "title=Original"]
         audio_stream_idx += 1
 
     total_audio = (1 if include_original else 0) + len(tracks_to_process)
@@ -1096,7 +1119,7 @@ async def dub_download(
         cmd += [f"-disposition:a:{i}", "0"]
 
     if default_track == "original" and include_original:
-        cmd += ["-disposition:a:0", "default"]
+        cmd += [f"-disposition:a:{original_idx}", "default"]
     else:
         # A stale/missing language preference still means "play a dub", not
         # "silently fall back to the source". The first processed dub is the
@@ -1617,6 +1640,53 @@ async def dub_prosody_mirror(job_id: str, req: ProsodyMirrorRequest):
             detail="The source audio could not be analysed. Re-import the source and try again.",
         ) from exc
     return {"source": source, "segments": [result.to_dict() for result in results]}
+
+
+@router.post("/dub/detect-delivery/{job_id}")
+async def dub_detect_delivery(job_id: str, req: ProsodyMirrorRequest):
+    """Suggest each line's direction from the source performance: emotion,
+    the speaker's laughs/sighs, and prosody (services.delivery_analysis).
+
+    Read-only: nothing on the job changes; the client applies suggestions to
+    the Direction field, where they stay editable.
+    """
+    _job_dir_or_400(job_id)
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    vocals = _optional_dub_artifact(job.get("vocals_path"), job_id)
+    mix = _optional_dub_artifact(job.get("audio_path"), job_id)
+    audio_path = vocals or mix
+    if not audio_path:
+        raise HTTPException(status_code=404, detail="No audio track available for delivery analysis")
+    spans = [
+        SegmentSpan(id=s.id, start=s.start, end=s.end, speaker_id=s.speaker_id or "")
+        for s in req.segments
+    ]
+    from services import delivery_analysis
+
+    # The source text (for the LLM's sincere-vs-performed judgement) comes from
+    # the job's own transcript, so the request schema stays the prosody mirror's.
+    texts = {
+        str(seg.get("id")): str(seg.get("text_original") or seg.get("text") or "")
+        for seg in job.get("segments") or [] if seg.get("id") is not None
+    }
+    try:
+        result = await asyncio.to_thread(delivery_analysis.detect, audio_path, spans, texts or None)
+    except AnalysisBudgetExceeded as exc:
+        logger.warning("Delivery detection refused: %s", log_safe(exc))
+        raise HTTPException(
+            status_code=413,
+            detail="The segments cover far more audio than the source holds. Remove duplicated or overlapping segments and try again.",
+        ) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Delivery detection could not read the source audio: %s", log_safe(exc))
+        raise HTTPException(
+            status_code=422,
+            detail="The source audio could not be analysed. Re-import the source and try again.",
+        ) from exc
+    result["source"] = "vocals" if vocals and vocals != mix else "mix"
+    return result
 
 
 @router.get("/dub/thumb/{job_id}")

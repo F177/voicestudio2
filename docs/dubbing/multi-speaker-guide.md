@@ -68,10 +68,14 @@ voice it will use:
 - Pick a saved voice from the list, or drag a voice chip onto a speaker, to
   use a voice from your library instead (for example a voice you designed).
 
-For steady character voices across a long video, set **Voice match** to
-**Consistent**: every line of a character then clones from the same
-reference. **Per line** follows each line's own delivery more closely but can
-drift between lines.
+**Voice match** starts on **Consistent**: every line of a character clones
+from the same reference, so voices stay steady across a long video. Switch to
+**Per line** to follow each line's own delivery more closely; it can drift
+between lines.
+
+For the best quality on a capable GPU, choose the **Quality** profile in
+**Settings → Performance**: dubbing then renders with 32 refinement steps
+(Balanced uses 16) and uses pyannote speaker detection and NLLB translation.
 
 ## 5. Generate and review
 

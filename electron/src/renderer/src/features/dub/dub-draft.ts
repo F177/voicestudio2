@@ -91,6 +91,18 @@ export function restoreDubDraft(raw: string | null, defaults: DubSession): DubSe
           translate_errors: Object.keys(translateErrors).length
             ? translateErrors
             : segment.translate_errors,
+          // Saved review state is user data from disk: keep only valid shapes.
+          seed:
+            Number.isInteger(segment.seed) && segment.seed! >= 0 && segment.seed! < 2 ** 31
+              ? segment.seed
+              : undefined,
+          review:
+            segment.review && typeof segment.review === 'object'
+              ? {
+                  transcript: segment.review.transcript === true || undefined,
+                  dub: segment.review.dub === true || undefined,
+                }
+              : undefined,
         };
       });
     const taskId = safeId(value.taskId);

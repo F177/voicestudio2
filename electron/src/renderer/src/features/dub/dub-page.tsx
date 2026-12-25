@@ -1,4 +1,5 @@
 import { DubProjects } from './dub-projects';
+import { dialectMatchesLang } from '@shared/api/dialects';
 import { segmentTimeLabel } from './segment-time-label';
 import { Menu } from '@base-ui/react/menu';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -35,6 +36,7 @@ import { useDubOnsets } from './use-dub-onsets';
 import { useDubLivePreview } from './use-dub-live-preview';
 import { formatSegmentTime, parseSegmentTimeField } from './segment-time-field';
 import { setDubFitOptions, setDubQuality, setDubProduction } from './dub-session';
+import type { DubSegment } from './dub-session';
 import { DEFAULT_REPAIR_AGENT_KEY } from '@/lib/repair-agent-events';
 import type { RepairAgentId, RepairAgentInfo } from '../../../../preload/index.d';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -92,7 +94,9 @@ import { useTtsReadiness } from '@/hooks/use-tts-readiness';
 import { useReviewMode } from '@/hooks/use-review-mode';
 import { apiFetch, apiJson, apiPath, describeError, isAbortError } from '@/lib/api/client';
 import { createObjectUrl, revokeObjectUrl } from '@/lib/audio/object-url';
-import { requestPlaybackSeek } from '@/lib/audio/playback-clock';
+import { requestPlaybackRange, requestPlaybackSeek } from '@/lib/audio/playback-clock';
+import { DubLineReview, DubReviewBar, type DubTake } from './dub-review-panel';
+import type { DubReviewStage } from './dub-review';
 import { beginAppActivity } from '@/lib/app-activity';
 import { TRANSLATION_TARGET_LABELS, translationTargetCode } from '@/lib/translation-targets';
 import { cn } from '@/lib/utils';
@@ -125,6 +129,8 @@ import {
   assignDubSpeakerProfile,
   nextDubSpeakerId,
   setDubSegmentsSpeaker,
+  setDubSegmentsReviewed,
+  setDubSegmentSeed,
   dubSession,
   DUB_STOP_FAILED,
   DUB_AGENT_UNAVAILABLE,
@@ -299,6 +305,10 @@ export function DubPage() {
   const segmentPreviewAbort = useRef<AbortController | null>(null);
   const previewPlayer = useRef<MediaPlayerInstance>(null);
   const previewHandoff = useRef<{ time: number; play: boolean } | null>(null);
+  // Dub review (#3129): which pass is shown, and a line range to play once
+  // the preview has switched to the audio it belongs to.
+  const [reviewStage, setReviewStage] = useState<DubReviewStage>('transcript');
+  const pendingRange = useRef<{ start: number; end: number } | null>(null);
   const warmedPreviewUrls = useRef(new Set<string>());
   const [preparingPreviews, setPreparingPreviews] = useState<Set<string>>(() => new Set());
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
@@ -559,6 +569,13 @@ export function DubPage() {
     setPreview(next);
   }, []);
   const restorePreviewPosition = useCallback(() => {
+    const range = pendingRange.current;
+    if (range) {
+      pendingRange.current = null;
+      previewHandoff.current = null;
+      requestPlaybackRange('dub-preview', range.start, range.end);
+      return;
+    }
     const player = previewPlayer.current;
     const handoff = previewHandoff.current;
     if (!player || !handoff) return;
@@ -743,6 +760,9 @@ export function DubPage() {
           segment_id: segment.id,
           text: inputs.text,
           language: inputs.target_lang || code || target,
+          dialect: dialectMatchesLang(session.dialect, inputs.target_lang || code)
+            ? session.dialect
+            : undefined,
           instruct: inputs.instruct || session.instruct || undefined,
           profile_id: inputs.profile_id || undefined,
           speed: inputs.speed || session.speed || 1,
@@ -871,6 +891,57 @@ export function DubPage() {
     if ((!provider || !translationReady) && !agentBatchReady) return;
     const skipped = await generateDubBatch(batchTargets, provider?.id);
     if (skipped.length) toast.error(t('dub.multi_lang_skipped', { langs: skipped.join(', ') }));
+  };
+
+  // ── Dub review (#3129) ────────────────────────────────────────────────
+  const reviewActive = reviewMode === 'on' && session.segments.length > 0 && Boolean(session.jobId);
+  const dubTrack = code && session.tracks.includes(code) ? code : session.tracks[0];
+  const canReviewDub = Boolean(dubTrack);
+  useEffect(() => {
+    // Guided, never required: a finished transcript opens the line review,
+    // a finished dub opens the audio review.
+    if (session.phase === 'done' && canReviewDub) setReviewStage('dub');
+    else if (session.phase === 'editing' && !canReviewDub) setReviewStage('transcript');
+  }, [session.phase, canReviewDub]);
+  const playLine = (segment: DubSegment, audio: string) => {
+    const start = Math.max(0, segment.start - 0.15);
+    const end = segment.end + 0.35;
+    if (preview === audio) {
+      requestPlaybackRange('dub-preview', start, end);
+      return;
+    }
+    pendingRange.current = { start, end };
+    switchPreview(audio);
+  };
+  const requestTakes = async (segment: DubSegment): Promise<DubTake[]> => {
+    const inputs = segmentGenInputs(segment);
+    const result = await apiJson<{ takes: DubTake[] }>(
+      `/dub/takes/${encodeURIComponent(session.jobId!)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          segment_id: segment.id,
+          text: inputs.text,
+          language: inputs.target_lang || target,
+          language_code: code || 'und',
+          dialect: dialectMatchesLang(session.dialect, inputs.target_lang || code)
+            ? session.dialect
+            : undefined,
+          profile_id: inputs.profile_id,
+          instruct: inputs.instruct || session.instruct || undefined,
+          direction: inputs.direction,
+          voice_match: session.voiceMatch || 'per_line',
+          count: 3,
+        }),
+      },
+    );
+    return result.takes;
+  };
+  const pickTake = (segment: DubSegment, take: DubTake) => {
+    if (!setDubSegmentSeed(segment.id, take.seed)) return;
+    setDubSegmentsReviewed(new Set([segment.id]), 'dub', true);
+    void generateTargets([segment.id]);
   };
 
   const splitAtCursor = (id: string, text: string) => {
@@ -1763,6 +1834,18 @@ export function DubPage() {
                       }
                     />
                   )}
+                  {reviewActive && (
+                    <DubReviewBar
+                      stage={reviewStage}
+                      onStage={setReviewStage}
+                      canReviewDub={canReviewDub}
+                      segments={session.segments}
+                      language={code}
+                      selectedId={selectedSegmentId}
+                      disabled={busy || Boolean(session.recovery)}
+                      onSelect={selectTranscriptSegment}
+                    />
+                  )}
                   <EngineNotice
                     operation="dub"
                     compact
@@ -2284,6 +2367,26 @@ export function DubPage() {
                                     {...find.activeRange(segment.id, 'text')}
                                   />
                                 </button>
+                              )}
+                              {reviewActive && (
+                                <DubLineReview
+                                  segment={segment}
+                                  stage={reviewStage}
+                                  language={code}
+                                  disabled={busy || Boolean(session.recovery)}
+                                  canTake={Boolean(segment.profile_id?.startsWith('auto'))}
+                                  onPlayOriginal={() => playLine(segment, 'original')}
+                                  onPlayDub={() => dubTrack && playLine(segment, dubTrack)}
+                                  onRequestTakes={() => requestTakes(segment)}
+                                  onUseTake={(take) => pickTake(segment, take)}
+                                  onReviewed={(value) =>
+                                    setDubSegmentsReviewed(
+                                      new Set([segment.id]),
+                                      reviewStage,
+                                      value,
+                                    )
+                                  }
+                                />
                               )}
                               {segment.plan?.suggested_text && (
                                 <div className="flex items-center gap-2 rounded-md border border-warning/20 bg-warning/5 p-1.5 text-xs">

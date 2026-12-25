@@ -79,6 +79,21 @@ models:
       - "DotTTS-SOAR-GGUF/dots-tts-soar-q8_0.gguf"
     note: "dots.tts on the native audio.cpp runtime, including Windows. Apache-2.0 weights."
 
+  # Fish Audio Drama 3 (#3129): independent GGUF conversions outside the
+  # audio.cpp repository, pinned in model_licenses.json like every repo.
+  - repo_id: "Jmica/Drama-3-GGUF"
+    label: "Fish Audio Drama 3 (audio.cpp Q4_K, expressive multilingual voice cloning)"
+    role: TTS
+    engines: [audiocpp-drama3]
+    size_gb: 24.6
+    required_files:
+      - "drama-3-backbone-8bit-experts-Q4_K_S.gguf"
+    allow_patterns:
+      - "drama-3-backbone-8bit-experts-Q4_K_S.gguf"
+      - "LICENSE"
+      - "NOTICE"
+    note: "Built with Fish Audio. ~23 GB; a 16 GB+ GPU is recommended (smaller cards offload experts to RAM). Fish Audio Community License: free for personal/research use and for commercial use under USD 500k annual revenue; no self-serve hosted TTS service; cloning a real person needs their consent."
+
   # ── ASR (optional — curated per platform) ─────────────────────────────
   # No ASR model is required to boot: TTS-only installs work. Dubbing,
   # dictation, and clone-reference transcription prompt for the curated

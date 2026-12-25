@@ -2226,6 +2226,19 @@
       "title": "Profile Id",
       "type": "string"
      },
+     "seed": {
+      "anyOf": [
+       {
+        "maximum": 2147483647.0,
+        "minimum": 0.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Seed"
+     },
      "speed": {
       "anyOf": [
        {
@@ -3742,6 +3755,18 @@
    },
    "SegmentPreviewRequest": {
     "properties": {
+     "dialect": {
+      "anyOf": [
+       {
+        "maxLength": 35,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dialect"
+     },
      "duration": {
       "anyOf": [
        {
@@ -4809,6 +4834,92 @@
     "title": "SystemInfoResponse",
     "type": "object"
    },
+   "TakesRequest": {
+    "properties": {
+     "count": {
+      "default": 3,
+      "maximum": 5.0,
+      "minimum": 1.0,
+      "title": "Count",
+      "type": "integer"
+     },
+     "dialect": {
+      "anyOf": [
+       {
+        "maxLength": 35,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dialect"
+     },
+     "direction": {
+      "anyOf": [
+       {
+        "maxLength": 2000,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Direction"
+     },
+     "instruct": {
+      "anyOf": [
+       {
+        "maxLength": 2000,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Instruct"
+     },
+     "language": {
+      "default": "Auto",
+      "title": "Language",
+      "type": "string"
+     },
+     "language_code": {
+      "default": "und",
+      "title": "Language Code",
+      "type": "string"
+     },
+     "profile_id": {
+      "maxLength": 300,
+      "minLength": 1,
+      "title": "Profile Id",
+      "type": "string"
+     },
+     "segment_id": {
+      "maxLength": 120,
+      "minLength": 1,
+      "title": "Segment Id",
+      "type": "string"
+     },
+     "text": {
+      "maxLength": 5000,
+      "title": "Text",
+      "type": "string"
+     },
+     "voice_match": {
+      "default": "consistent",
+      "title": "Voice Match",
+      "type": "string"
+     }
+    },
+    "required": [
+     "segment_id",
+     "text",
+     "profile_id"
+    ],
+    "title": "TakesRequest",
+    "type": "object"
+   },
    "TranscriptSegment": {
     "properties": {
      "cue_source_id": {
@@ -4986,6 +5097,17 @@
       ],
       "title": "Reflect"
      },
+     "scene_context": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Scene Context"
+     },
      "segments": {
       "items": {
        "$ref": "#/components/schemas/TranslateSegment"
@@ -5066,6 +5188,18 @@
        }
       ],
       "title": "Slot Seconds"
+     },
+     "speaker": {
+      "anyOf": [
+       {
+        "maxLength": 80,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Speaker"
      },
      "start": {
       "anyOf": [
@@ -6188,6 +6322,18 @@
    },
    "schemas__requests__DubRequest": {
     "properties": {
+     "dialect": {
+      "anyOf": [
+       {
+        "maxLength": 35,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Dialect"
+     },
      "fit_options": {
       "anyOf": [
        {
@@ -11512,6 +11658,54 @@
     "summary": "Dub Cleanup Segments"
    }
   },
+  "/dub/detect-delivery/{job_id}": {
+   "post": {
+    "description": "Suggest each line's direction from the source performance: emotion,\nthe speaker's laughs/sighs, and prosody (services.delivery_analysis).\n\nRead-only: nothing on the job changes; the client applies suggestions to\nthe Direction field, where they stay editable.",
+    "operationId": "dub_detect_delivery_dub_detect_delivery__job_id__post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "job_id",
+      "required": true,
+      "schema": {
+       "title": "Job Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ProsodyMirrorRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Dub Detect Delivery"
+   }
+  },
   "/dub/download-audio/{job_id}": {
    "get": {
     "operationId": "dub_download_audio_dub_download_audio__job_id__get",
@@ -11964,6 +12158,18 @@
       }
      },
      {
+      "description": "Match each dubbed voice to the original recording: per-speaker EQ, room reverb and per-line loudness (services.acoustic_match).",
+      "in": "query",
+      "name": "match_original",
+      "required": false,
+      "schema": {
+       "default": false,
+       "description": "Match each dubbed voice to the original recording: per-speaker EQ, room reverb and per-line loudness (services.acoustic_match).",
+       "title": "Match Original",
+       "type": "boolean"
+      }
+     },
+     {
       "in": "header",
       "name": "X-VoiceStudio-Path-Authorization",
       "required": false,
@@ -12106,6 +12312,18 @@
        "description": "Audio-only jobs (#119): output container \u2014 wav, m4a, mp3, or flac. Ignored for video jobs.",
        "title": "Out Format",
        "type": "string"
+      }
+     },
+     {
+      "description": "Match each dubbed voice to the original recording: per-speaker EQ, room reverb and per-line loudness (services.acoustic_match).",
+      "in": "query",
+      "name": "match_original",
+      "required": false,
+      "schema": {
+       "default": false,
+       "description": "Match each dubbed voice to the original recording: per-speaker EQ, room reverb and per-line loudness (services.acoustic_match).",
+       "title": "Match Original",
+       "type": "boolean"
       }
      },
      {
@@ -13143,6 +13361,110 @@
      }
     },
     "summary": "Dub Sync Transcript"
+   }
+  },
+  "/dub/takes/{job_id}": {
+   "post": {
+    "description": "Voice one line ``count`` times with new seeds; return the takes to pick from.",
+    "operationId": "generate_takes_dub_takes__job_id__post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "job_id",
+      "required": true,
+      "schema": {
+       "title": "Job Id",
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TakesRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Generate Takes"
+   }
+  },
+  "/dub/takes/{job_id}/{segment_id}/{name}": {
+   "get": {
+    "description": "Serve one generated take.",
+    "operationId": "get_take_dub_takes__job_id___segment_id___name__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "job_id",
+      "required": true,
+      "schema": {
+       "title": "Job Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "segment_id",
+      "required": true,
+      "schema": {
+       "title": "Segment Id",
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "name",
+      "required": true,
+      "schema": {
+       "title": "Name",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Get Take"
    }
   },
   "/dub/thumb/{job_id}": {

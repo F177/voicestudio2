@@ -4317,5 +4317,31 @@
       "failed": "Fallou",
       "cancelled": "Cancelado"
     }
+  },
+  "dubReview": {
+    "title": "Revisión",
+    "stageTranscript": "1 · Frases y hablantes",
+    "stageDub": "2 · Doblaje",
+    "dubNotReady": "Genera el doblaje primero",
+    "progress": "{{done}} de {{total}} revisadas",
+    "suspiciousCount": "{{n}} para revisar primero",
+    "next": "Siguiente por revisar",
+    "allDone": "Todo revisado",
+    "playOriginal": "Original",
+    "playDub": "Doblaje",
+    "takes": "3 tomas",
+    "takesLoading": "Generando tomas…",
+    "takesUnavailable": "Las tomas requieren una voz clonada del vídeo",
+    "takesHint": "Escucha y elige la mejor toma",
+    "takeLabel": "Toma {{number}}",
+    "useTake": "Usar esta",
+    "takePicked": "toma elegida",
+    "reviewed": "Revisada",
+    "reason": {
+      "translation": "traducción",
+      "timing": "tiempo",
+      "speed": "acelerada",
+      "recognition": "revisar palabras"
+    }
   }
 }

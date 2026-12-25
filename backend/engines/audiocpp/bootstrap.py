@@ -32,6 +32,7 @@ import functools
 import logging
 import os
 import platform
+import re
 import subprocess  # nosec B404 -- fixed argv probes a user-selected executable
 import sys
 from dataclasses import dataclass
@@ -97,11 +98,14 @@ DEFAULT_PORT = 17860
 
 @dataclass(frozen=True)
 class ModelPackage:
-    """One audio.cpp model family served from :data:`HF_MODEL_REPO`.
+    """One audio.cpp model family and the GGUF package it loads.
 
-    Every family shares the managed runtime and the pinned repository
-    revision; each has its own package, loopback port and server.json
-    directory so two loaded engines never collide.
+    Every family shares the managed runtime; each has its own package,
+    loopback port and server.json directory so two loaded engines never
+    collide. Most packages live in :data:`HF_MODEL_REPO` at
+    :data:`HF_MODEL_REVISION`; a family published elsewhere (Fish Audio
+    Drama 3) names its own repository and immutable revision. An empty
+    ``package_dir`` means the package sits at the repository root.
     """
 
     family: str
@@ -114,6 +118,12 @@ class ModelPackage:
     port_env: str
     model_env: str
     workdir: str
+    hf_repo: str = HF_MODEL_REPO
+    hf_revision: str = HF_MODEL_REVISION
+
+    def package_path(self, filename: str) -> str:
+        """Repository-relative path of ``filename`` inside this package."""
+        return f"{self.package_dir}/{filename}" if self.package_dir else filename
 
 
 #: Breeze-TTS-2 — the original package. Its constants stay as above so
@@ -145,6 +155,31 @@ DOTS = ModelPackage(
     port_env="OMNIVOICE_AUDIOCPP_DOTS_PORT",
     model_env="OMNIVOICE_AUDIOCPP_DOTS_MODEL",
     workdir="audiocpp-dots",
+)
+
+#: Fish Audio Drama 3 (#3129) — the ``fish_drama3`` family, first shipped in
+#: audio.cpp v0.9.3. Not part of the audio.cpp GGUF repository: the runnable
+#: packages are the independent Jmica/Drama-3-GGUF conversions (V2, built
+#: from fishaudio/drama-3 revision 78e5ab7), pinned here to an exact commit.
+#: Weights are under the Fish Audio Community License 1.0 ("Built with Fish
+#: Audio"); see docs/engines/audio-cpp.md#fish-audio-drama-3.
+DRAMA3_HF_REPO = "Jmica/Drama-3-GGUF"
+DRAMA3_HF_REVISION = "060acc8e5d9e5d16baf647c775dfe1a1438f5f35"
+DRAMA3 = ModelPackage(
+    family="fish_drama3",
+    model_id="fish-drama3",
+    package_dir="",
+    # Q4_K experts + Q8_0 backbone (22.91 GiB): the converter's reference
+    # profile. Q3_K_S / Q2_K packages are selectable through package_env.
+    default_package="drama-3-backbone-8bit-experts-Q4_K_S.gguf",
+    label="Fish Audio Drama 3",
+    default_port=DEFAULT_PORT + 2,
+    package_env="OMNIVOICE_AUDIOCPP_DRAMA3_PACKAGE",
+    port_env="OMNIVOICE_AUDIOCPP_DRAMA3_PORT",
+    model_env="OMNIVOICE_AUDIOCPP_DRAMA3_MODEL",
+    workdir="audiocpp-drama3",
+    hf_repo=DRAMA3_HF_REPO,
+    hf_revision=DRAMA3_HF_REVISION,
 )
 
 
@@ -440,6 +475,29 @@ def resolve_server_binary() -> Path:
     )
 
 
+_GLIBC_MISSING = re.compile(r"version [`'\"]GLIBC_(\d+\.\d+)[`'\"] not found")
+
+
+def glibc_requirement_error(stderr: str | None) -> str | None:
+    """Actionable message when the dynamic loader rejects the binary's glibc.
+
+    The upstream Linux prebuilt is linked against a newer glibc than current
+    LTS distributions ship (v0.9.4 needs 2.43; Ubuntu 24.04 has 2.39), so the
+    loader exits before audio.cpp runs and the generic "discovery failed"
+    message would hide the only fix: a binary built on this system.
+    """
+    match = _GLIBC_MISSING.search(stderr or "")
+    if not match:
+        return None
+    return (
+        f"The audio.cpp {VERSION} Linux prebuilt needs glibc {match.group(1)} "
+        f"or newer, which this system does not have. Build audiocpp_server "
+        f"from source (https://github.com/{GH_REPO}, scripts/build_linux.sh "
+        f"--backend cuda or --backend vulkan) and set {BIN_ENV} to the built "
+        "binary. See docs/engines/audio-cpp.md#linux-glibc."
+    )
+
+
 @functools.lru_cache(maxsize=4)
 def _probe_device_outcome(binary: str) -> _ProbeOutcome:
     try:
@@ -464,6 +522,9 @@ def _probe_device_outcome(binary: str) -> _ProbeOutcome:
             )
         )
     if proc.returncode != 0:
+        glibc = glibc_requirement_error(proc.stderr)
+        if glibc:
+            return _ProbeOutcome(error=glibc)
         return _ProbeOutcome(
             error=(
                 "audiocpp_server device discovery failed "
@@ -708,7 +769,9 @@ def package_filename(package: ModelPackage = BREEZE) -> str:
     return os.environ.get(package.package_env, "").strip() or package.default_package
 
 
-def _materialize_gguf_cache_path(model_file: Path) -> Path:
+def _materialize_gguf_cache_path(
+    model_file: Path, revision: str = HF_MODEL_REVISION,
+) -> Path:
     """Return a real ``.gguf`` path when the HF snapshot is a symlink.
 
     audio.cpp canonicalizes model paths before inspecting the suffix. The
@@ -745,7 +808,7 @@ def _materialize_gguf_cache_path(model_file: Path) -> Path:
         raise RuntimeError(f"audio.cpp model alias could not be created: {alias}")
 
     alias = model_file.with_name(
-        f".{model_file.stem}-{HF_MODEL_REVISION[:12]}.audiocpp.gguf"
+        f".{model_file.stem}-{revision[:12]}.audiocpp.gguf"
     )
     try:
         return _link(alias)
@@ -755,7 +818,7 @@ def _materialize_gguf_cache_path(model_file: Path) -> Path:
             # target. Put the suffix-preserving hard link beside the resolved
             # file so no multi-gigabyte copy is needed.
             target_alias = resolved.with_name(
-                f".{resolved.name}-{HF_MODEL_REVISION[:12]}.audiocpp.gguf"
+                f".{resolved.name}-{revision[:12]}.audiocpp.gguf"
             )
             try:
                 return _link(target_alias)
@@ -797,11 +860,11 @@ def resolve_model_file(package: ModelPackage = BREEZE) -> Path:
     try:
         cached = Path(
             snapshot_download(
-                repo_id=HF_MODEL_REPO,
-                # Full immutable commit SHA declared above; Bandit cannot follow
-                # the module constant through this call.
-                revision=HF_MODEL_REVISION,  # nosec B615
-                allow_patterns=[f"{package.package_dir}/{filename}"],
+                repo_id=package.hf_repo,
+                # Full immutable commit SHA declared on the package; Bandit
+                # cannot follow the dataclass field through this call.
+                revision=package.hf_revision,  # nosec B615
+                allow_patterns=[package.package_path(filename)],
                 local_files_only=True,
             )
         )
@@ -811,18 +874,22 @@ def resolve_model_file(package: ModelPackage = BREEZE) -> Path:
             f"{package.label} model from the engine's Weights list in Model "
             f"Catalogue, or set {package.model_env} to an existing GGUF file."
         ) from exc
-    model_file = cached / package.package_dir / filename
+    model_file = cached / package.package_path(filename)
     if not model_file.is_file():
         raise RuntimeError(
             f"{package.label} package {filename} is not completely "
             "installed. Reinstall it from the engine's Weights list in Model Catalogue."
         )
-    return _materialize_gguf_cache_path(model_file)
+    return _materialize_gguf_cache_path(model_file, package.hf_revision)
 
 
 __all__ = [
     "BREEZE",
     "DOTS",
+    "DRAMA3",
+    "DRAMA3_HF_REPO",
+    "DRAMA3_HF_REVISION",
+    "glibc_requirement_error",
     "ModelPackage",
     "AudioCPPDevice",
     "AudioCPPSelection",

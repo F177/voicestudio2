@@ -35,6 +35,9 @@ class DubSegment(BaseModel):
     # `srt_source.id`) while its text is still that import's text. Without
     # it the job forgets the imported cue markup (#2295).
     cue_source_id: Optional[str] = None
+    # The take picked in dub review (#3129): voices an auto-cloned line with
+    # this seed instead of its speaker's, so the render reproduces that take.
+    seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
 
     @field_validator("effect_preset")
     @classmethod
@@ -68,6 +71,9 @@ class DubRequest(BaseModel):
     segments: List[DubSegment] = Field(min_length=1)
     language: str = "Auto"
     language_code: str = "und"  # ISO 639-1 for ffmpeg metadata (e.g. "es", "fr", "de")
+    # Regional dialect the translation targeted (BCP-47, e.g. "pt-BR"). Engines
+    # that voice an accent from it (accepts_dialect — Drama 3, #3129) get it.
+    dialect: Optional[str] = Field(default=None, max_length=35)
     instruct: str = ""
     # None means "use the shared performance profile". An explicit value is
     # still authoritative for Production overrides and existing API clients.
@@ -155,6 +161,9 @@ class TranslateSegment(BaseModel):
     # slot_seconds still get rate_ratio badges, just no plan verdicts.
     start: Optional[float] = None
     end: Optional[float] = None
+    # Who says the line ("Speaker 2"): the LLM sees it with the scene around
+    # the line (#3129). Filled from the job's transcript when omitted.
+    speaker: Optional[str] = Field(default=None, max_length=80)
 
 class TranslateRequest(BaseModel):
     segments: List[TranslateSegment]
@@ -171,6 +180,9 @@ class TranslateRequest(BaseModel):
     # Google) can't honor it; the response then carries dialect_applied=false.
     dialect: Optional[str] = None
     translation_instructions: Optional[str] = Field(default=None, max_length=5000)
+    # Scene context per line (#3129): None = server default (on), False = each
+    # line alone, as before. Lets the same transcript be compared both ways.
+    scene_context: Optional[bool] = None
     # Two-stage LLM translation quality (provider="openai" only; MT engines
     # ignore both). None = default ON for the LLM engine.
     #   auto_glossary — one up-front LLM pass over the full transcript extracts

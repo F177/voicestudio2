@@ -33,6 +33,9 @@ MERGE_GAP_ULTRA = 2.0 # seconds — wider gap tolerated for ultra-short (< 0.5s 
 ULTRA_SHORT_DUR = 0.5 # seconds — threshold for "always fold" regardless of neighbor match
 ULTRA_SHORT_CHARS = 4 # chars — same tier
 SPEAKER_GAP = 1.2     # seconds — heuristic speaker-change gap (no pyannote)
+KEEP_APART_GAP = 1.0  # seconds — a short line this far from its neighbour is
+                      # its own beat (a question between laughs): merging it
+                      # makes the dub speak through the pause (#3129)
 
 # Sentence-end punctuation across Latin, CJK, Bengali, Arabic, Thai, Armenian, Hindi, etc.
 _SENTENCE_END = re.compile(
@@ -72,6 +75,9 @@ class Word:
     start: float
     end: float
     text: str
+    #: Timing spread evenly over its line, not measured (forced alignment
+    #: skipped the line): it carries no pause information.
+    estimated: bool = False
 
 
 @dataclass
@@ -109,7 +115,8 @@ def _serialize_words(words: Sequence[Word]) -> list[dict]:
     ``to_dict`` carries it onto the job) to drive the karaoke hardsub export.
     """
     return [
-        {"text": w.text, "start": round(w.start, 3), "end": round(w.end, 3)}
+        {"text": w.text, "start": round(w.start, 3), "end": round(w.end, 3),
+         **({"estimated": True} if w.estimated else {})}
         for w in words
     ]
 
@@ -232,7 +239,7 @@ def _spread_words(text: str, s: float, e: float) -> List[Word]:
         return []
     tokens = text.split(" ")
     dur = (e - s) / max(len(tokens), 1)
-    return [Word(start=s + k * dur, end=s + (k + 1) * dur, text=tok)
+    return [Word(start=s + k * dur, end=s + (k + 1) * dur, text=tok, estimated=True)
             for k, tok in enumerate(tokens)]
 
 
@@ -246,7 +253,7 @@ def _timed_words(seg: dict) -> List[Word]:
         we = float(w.get("end", seg.get("end", ws + 0.1)))
         if we <= ws:
             we = ws + 0.05
-        words.append(Word(start=ws, end=we, text=wt))
+        words.append(Word(start=ws, end=we, text=wt, estimated=bool(w.get("estimated"))))
     return words
 
 
@@ -327,8 +334,13 @@ def _build_segments_from_words(words: Sequence[Word]) -> List[Segment]:
         too_long = buf_dur >= MAX_DUR or buf_chars >= MAX_CHARS
         at_ideal = buf_dur >= IDEAL_DUR and buf_chars >= MIN_CHARS
 
+        # A real pause (a laugh, a reaction) ends the line whatever its length:
+        # the dub must be silent where the performer is (#3129). Evenly spread
+        # (estimated) words carry no pauses and never trigger this.
+        if next_gap >= KEEP_APART_GAP and not w.estimated:
+            flush_buf()
         # Natural-boundary flush at target length.
-        if at_ideal and ends_sentence:
+        elif at_ideal and ends_sentence:
             flush_buf()
         elif too_long and (ends_sentence or ends_clause):
             flush_buf()
@@ -414,10 +426,20 @@ def _merge_short(segments: List[Segment]) -> List[Segment]:
                 target = prev
             elif next_ok:
                 target = nxt
-            elif prev_same:
+            elif prev_same and prev_gap < KEEP_APART_GAP and (
+                not next_same or prev_gap <= next_gap
+            ):
                 target = prev
-            elif next_same:
+            elif next_same and next_gap < KEEP_APART_GAP:
                 target = nxt
+            elif prev_same and prev_gap < KEEP_APART_GAP:
+                target = prev
+            elif _is_ultra_short(s) and (prev_same or next_same):
+                # Stray token: its own speaker's nearest line, as before.
+                if prev_same and next_same:
+                    target = prev if prev_gap <= next_gap else nxt
+                else:
+                    target = prev if prev_same else nxt
             elif _is_ultra_short(s):
                 # Stray token — fold into closest neighbor regardless of speaker.
                 if prev and nxt:
@@ -513,10 +535,121 @@ def clean_up_segments(segments: List[dict]) -> List[dict]:
         except (TypeError, ValueError):
             continue
     objs = [s for s in objs if s.end > s.start and s.text]
+    objs = _resplit_unpunctuated_runs(objs)
     objs = _merge_short(objs)
     objs = _stitch_adjacent_shorts(objs)
     objs = _merge_short(objs)
     return [s.to_dict() for s in objs]
+
+
+#: A pause this long inside an unpunctuated run is where a sentence ended.
+STRONG_PAUSE = 1.0
+
+
+def _ends_sentence(text: str) -> bool:
+    tokens = (text or "").split()
+    return bool(tokens) and bool(_SENTENCE_END.search(tokens[-1] + " "))
+
+
+def _timed_word_list(seg: Segment) -> list[dict]:
+    words = seg.extra.get("words")
+    if not isinstance(words, list) or not words:
+        return []
+    try:
+        return [w for w in words if float(w["start"]) <= float(w["end"])]
+    except (KeyError, TypeError, ValueError):
+        return []
+
+
+def _pause_cuts(words: Sequence[dict]) -> list[int]:
+    """Indices ``k`` where a new piece starts at ``words[k]``: after each
+    sentence end, at every pause of ``STRONG_PAUSE`` or more, then at the
+    longest pause inside any piece still over ``MAX_DUR``."""
+    def text(w):
+        return str(w.get("text", w.get("word", "")) or "").strip()
+
+    cuts = {
+        k for k in range(1, len(words))
+        if _SENTENCE_END.search(text(words[k - 1]) + " ")
+        or float(words[k]["start"]) - float(words[k - 1]["end"]) >= STRONG_PAUSE
+    }
+    changed = True
+    while changed:
+        changed = False
+        bounds = [0, *sorted(cuts), len(words)]
+        for a, b in zip(bounds, bounds[1:]):
+            if b - a < 4 or float(words[b - 1]["end"]) - float(words[a]["start"]) <= MAX_DUR:
+                continue
+            mid = (a + b) / 2
+            # Longest pause; among equal ones (evenly spread words have none),
+            # the one nearest the middle, never a two-word sliver.
+            k = max(range(a + 2, b - 1),
+                    key=lambda i: (round(float(words[i]["start"]) - float(words[i - 1]["end"]), 2),
+                                   -abs(i - mid)))
+            cuts.add(k)
+            changed = True
+    return sorted(cuts)
+
+
+def _single_line_needs_recut(seg: Segment) -> bool:
+    """One unpunctuated line over the length limit or holding a real pause."""
+    words = _timed_word_list(seg)
+    if len(words) < 4 or _ends_sentence(seg.text) or any(
+        _SENTENCE_END.search(str(w.get("text", w.get("word", ""))) + " ") for w in words
+    ):
+        return False
+    if float(words[-1]["end"]) - float(words[0]["start"]) > MAX_DUR:
+        return True
+    return any(float(b["start"]) - float(a["end"]) >= STRONG_PAUSE for a, b in zip(words, words[1:]))
+
+
+def _resplit_unpunctuated_runs(segments: List[Segment]) -> List[Segment]:
+    """Re-cut runs of one speaker's lines that never close a sentence.
+
+    Whisper sometimes returns a stretch with no punctuation or capitals, cut
+    every few seconds wherever its window ended ("he know what" | "he came for
+    all right"). The stitch passes key on punctuation, so those fragments were
+    translated one by one. The run's words are pooled and cut again at
+    sentence ends and real pauses instead. Runs without word timings are left
+    alone.
+    """
+    out: List[Segment] = []
+    i = 0
+    while i < len(segments):
+        j = i
+        while (
+            j + 1 < len(segments)
+            and not _ends_sentence(segments[j].text)
+            and segments[j + 1].speaker_id == segments[j].speaker_id
+            and segments[j + 1].start - segments[j].end <= STITCH_GAP
+            and _timed_word_list(segments[j])
+            and _timed_word_list(segments[j + 1])
+        ):
+            j += 1
+        if j == i and not _single_line_needs_recut(segments[i]):
+            out.append(segments[i])
+            i += 1
+            continue
+        run = segments[i:j + 1]
+        words = [w for s in run for w in _timed_word_list(s)]
+        cuts = [0, *_pause_cuts(words), len(words)]
+        first = run[0]
+        for n, (a, b) in enumerate(zip(cuts, cuts[1:])):
+            piece_words = words[a:b]
+            text = _join_text(w.get("text", w.get("word", "")) for w in piece_words)
+            extra = {**first.extra, "words": piece_words}
+            if "text_original" in extra:
+                extra["text_original"] = text
+            out.append(Segment(
+                start=first.start if a == 0 else float(piece_words[0]["start"]),
+                end=run[-1].end if b == len(words) else float(piece_words[-1]["end"]),
+                text=text,
+                speaker_id=first.speaker_id,
+                id=first.id if n == 0 else f"{first.id}-p{n}",
+                extra=extra,
+            ))
+        i = j + 1
+    return out
 
 
 def _apply_scene_cuts(segments: List[Segment], scene_cuts: Iterable[float]) -> List[Segment]:
@@ -1020,3 +1153,113 @@ def deduplicate_chunk_segments(segments: list[dict]) -> list[dict]:
     result = [{**row, 'start': bounds(row)[0], 'end': bounds(row)[1]}
               if index in adjust else row for index, row in enumerate(result)]
     return result
+
+
+#: Voiced-region detection for :func:`retime_estimated_words`.
+_RETIME_FRAME_S = 0.02
+_RETIME_DROP_DB = 30.0     # voiced = within this of the line's loud frames
+_RETIME_BRIDGE_S = 0.25    # shorter silences are inside a phrase
+_RETIME_MIN_REGION_S = 0.1
+
+
+def _voiced_regions(audio, sr: int, start: float, end: float) -> list[tuple[float, float]]:
+    import numpy as np
+
+    a, b = max(0, int(start * sr)), min(len(audio), int(end * sr))
+    frame = max(1, int(_RETIME_FRAME_S * sr))
+    x = np.asarray(audio[a:b], dtype=np.float32)
+    n = len(x) // frame
+    if n < 2:
+        return []
+    db = 20 * np.log10(np.sqrt((x[: n * frame].reshape(n, frame) ** 2).mean(axis=1)) + 1e-9)
+    voiced = db >= np.percentile(db, 90) - _RETIME_DROP_DB
+    regions: list[list[float]] = []
+    for k in np.flatnonzero(voiced):
+        t0 = start + k * _RETIME_FRAME_S
+        if regions and t0 - regions[-1][1] <= _RETIME_BRIDGE_S:
+            regions[-1][1] = t0 + _RETIME_FRAME_S
+        else:
+            regions.append([t0, t0 + _RETIME_FRAME_S])
+    return [(float(r0), float(min(r1, end))) for r0, r1 in regions if r1 - r0 >= _RETIME_MIN_REGION_S]
+
+
+def retime_estimated_words(segments: List[dict], audio, sr: int) -> int:
+    """Re-time evenly spread words onto the line's voiced stretches.
+
+    When forced alignment skips a line its words are spread evenly over it
+    (:func:`_spread_words`), so the line has no pauses and clean-up cannot tell
+    where a sentence ended. Placing the words over the voiced audio in
+    proportion to their length puts the silences back between words. Still an
+    estimate (the flag stays), but one with the real pauses. Call on separated
+    vocals only: on a full mix, music and crowd read as voice. Returns the
+    number of lines re-timed.
+    """
+    done = 0
+    for seg in segments:
+        words = seg.get("words")
+        if not (isinstance(words, list) and len(words) >= 2
+                and all(isinstance(w, dict) and w.get("estimated") for w in words)):
+            continue
+        try:
+            regions = _voiced_regions(audio, sr, float(seg["start"]), float(seg["end"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if len(regions) < 2:
+            continue  # one stretch of speech: nothing to learn
+        weights = [len(str(w.get("text", w.get("word", "")))) + 1 for w in words]
+        total_w = float(sum(weights))
+        total_t = sum(r1 - r0 for r0, r1 in regions)
+
+        def place(u: float) -> tuple[float, int]:
+            """Voiced-time offset → (real time, region index)."""
+            for idx, (r0, r1) in enumerate(regions):
+                if u <= r1 - r0 + 1e-9:
+                    return r0 + u, idx
+                u -= r1 - r0
+            return regions[-1][1], len(regions) - 1
+
+        acc = 0.0
+        for w, weight in zip(words, weights):
+            u0, u1 = acc / total_w * total_t, (acc + weight) / total_w * total_t
+            acc += weight
+            t0, i0 = place(u0)
+            t1, i1 = place(u1)
+            if i0 != i1:
+                # A word does not span a silence: keep it in the region that
+                # holds most of it.
+                if regions[i0][1] - t0 >= t1 - regions[i1][0]:
+                    t1 = regions[i0][1]
+                else:
+                    t0 = regions[i1][0]
+            w["start"], w["end"] = round(float(t0), 3), round(float(max(t1, t0 + 0.01)), 3)
+        done += 1
+    return done
+
+
+def shift_timed_segments(segments, offset: float) -> Optional[list]:
+    """ASR ``segments`` (with per-word times) moved ``offset`` seconds later.
+
+    For results of a transcription chunk that starts ``offset`` seconds into
+    the recording. Returns None unless at least one word carries real times,
+    so callers fall back to the chunk-level text exactly as before.
+    """
+    out, any_words = [], False
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        try:
+            s0, s1 = float(seg["start"]) + offset, float(seg["end"]) + offset
+        except (KeyError, TypeError, ValueError):
+            continue
+        words = []
+        for w in seg.get("words") or []:
+            try:
+                ws, we = float(w["start"]) + offset, float(w["end"]) + offset
+            except (KeyError, TypeError, ValueError):
+                continue
+            text = (w.get("word") or w.get("text") or "").strip()
+            if text:
+                words.append({"word": text, "start": ws, "end": we})
+        any_words = any_words or bool(words)
+        out.append({"text": seg.get("text", ""), "start": s0, "end": s1, "words": words})
+    return out if any_words else None

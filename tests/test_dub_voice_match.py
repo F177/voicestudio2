@@ -510,3 +510,329 @@ def test_saved_profile_instructions_keep_the_reference_for_every_dub_line(
         }
         model = patched_generate({"duration": 6.0, "dubbed_tracks": {}}, body)
         assert model.refs == expected
+
+
+# ── #3129: engines that flip accent between draws get one seed per speaker ──
+
+
+class _SeedCapturingModel(_RefCapturingModel):
+    def __init__(self):
+        super().__init__()
+        self.seeds: list = []
+
+    def generate(self, text=None, ref_audio=None, ref_text=None, cache_ref=None, **kwargs):
+        self.seeds.append(kwargs.get("seed"))
+        return super().generate(text, ref_audio, ref_text, cache_ref, **kwargs)
+
+
+def _seeded_backend(monkeypatch, model, *, seeds_speakers: bool):
+    import api.routers.dub_generate as dg
+
+    class _SeedBackend(_FakeBackend):
+        supports_generation_seed = True
+        seeds_cloned_speakers = seeds_speakers
+
+    async def _resolve(**kwargs):
+        return _SeedBackend(model)
+
+    monkeypatch.setattr(dg, "resolve_generation_backend", _resolve)
+
+
+def _two_speaker_body(**over):
+    body = {
+        "segments": [
+            {"start": 0.0, "end": 1.5, "text": "oi", "profile_id": "auto:speaker_1"},
+            {"start": 1.5, "end": 3.0, "text": "olá", "profile_id": "auto:speaker_2"},
+            {"start": 3.0, "end": 4.5, "text": "tudo bem", "profile_id": "auto:speaker_1"},
+        ],
+        "segment_ids": ["0", "1", "2"],
+        "language": "Auto",
+        "language_code": "pt-BR",
+        "num_step": 4,
+        "timing_strategy": "concise",
+    }
+    body.update(over)
+    return body
+
+
+_THREE_LINE_JOB = {
+    **_DIARIZED_JOB,
+    "segments": [
+        {"id": "0", "speaker_id": "Speaker 1"},
+        {"id": "1", "speaker_id": "Speaker 2"},
+        {"id": "2", "speaker_id": "Speaker 1"},
+    ],
+}
+
+
+@pytest.mark.parametrize("voice_match", ["consistent", "per_line"])
+def test_accent_drifting_engine_gets_one_stable_seed_per_speaker(
+    patched_generate, monkeypatch, voice_match
+):
+    """Drama 3 flipped pt-BR/pt-PT line to line when every line drew a fresh
+    sample: each cloned speaker now keeps one seed, distinct per speaker and
+    identical across runs."""
+    from services.tts_backend import speaker_seed
+
+    model = _SeedCapturingModel()
+    _seeded_backend(monkeypatch, model, seeds_speakers=True)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(voice_match=voice_match))
+    first = list(model.seeds)
+    assert first[0] == first[2] == speaker_seed("speaker_1")
+    assert first[1] == speaker_seed("speaker_2") != first[0]
+
+    model.seeds.clear()
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(voice_match=voice_match))
+    assert model.seeds == first
+
+
+def test_auto_seg_default_binding_seeds_by_the_segments_speaker(patched_generate, monkeypatch):
+    model = _SeedCapturingModel()
+    _seeded_backend(monkeypatch, model, seeds_speakers=True)
+    patched_generate(_HEURISTIC_JOB, _heuristic_body(language_code="pt-BR"))
+    assert len(set(model.seeds)) == 1 and model.seeds[0] is not None
+
+
+def test_other_engines_keep_fresh_draws_per_line(patched_generate, monkeypatch):
+    model = _SeedCapturingModel()
+    _seeded_backend(monkeypatch, model, seeds_speakers=False)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(voice_match="consistent"))
+    assert model.seeds == [None, None, None]
+
+
+def test_speaker_seed_is_stable_and_31_bit():
+    from services.tts_backend import speaker_seed
+
+    assert speaker_seed("speaker_1") == speaker_seed("speaker_1")
+    assert speaker_seed("speaker_1") != speaker_seed("speaker_2")
+    assert 0 <= speaker_seed("x") < 2**31
+
+
+def test_drama3_opts_into_per_speaker_seeds():
+    from engines.audiocpp import AudioCPPBackend, AudioCPPDrama3Backend
+
+    assert AudioCPPDrama3Backend.seeds_cloned_speakers is True
+    assert AudioCPPDrama3Backend.supports_generation_seed is True
+    assert AudioCPPBackend.seeds_cloned_speakers is False
+
+
+# ── #3129: the dub's dialect reaches engines that voice an accent from it ──
+
+
+class _DialectCapturingModel(_RefCapturingModel):
+    def __init__(self):
+        super().__init__()
+        self.dialects: list = []
+
+    def generate(self, text=None, ref_audio=None, ref_text=None, cache_ref=None, **kwargs):
+        self.dialects.append(kwargs.get("dialect", "<absent>"))
+        return super().generate(text, ref_audio, ref_text, cache_ref, **kwargs)
+
+
+def _dialect_backend(monkeypatch, model, *, accepts: bool):
+    import api.routers.dub_generate as dg
+
+    class _DialectBackend(_FakeBackend):
+        accepts_dialect = accepts
+
+    async def _resolve(**kwargs):
+        return _DialectBackend(model)
+
+    monkeypatch.setattr(dg, "resolve_generation_backend", _resolve)
+
+
+def test_dialect_reaches_engines_that_voice_it(patched_generate, monkeypatch):
+    model = _DialectCapturingModel()
+    _dialect_backend(monkeypatch, model, accepts=True)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(language="Portuguese", dialect="pt-BR"))
+    assert model.dialects == ["pt-BR"] * 3
+
+
+def test_dialect_never_reaches_other_engines(patched_generate, monkeypatch):
+    model = _DialectCapturingModel()
+    _dialect_backend(monkeypatch, model, accepts=False)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(language="Portuguese", dialect="pt-BR"))
+    assert model.dialects == ["<absent>"] * 3
+
+
+def test_line_in_another_language_does_not_get_the_dubs_accent(patched_generate, monkeypatch):
+    model = _DialectCapturingModel()
+    _dialect_backend(monkeypatch, model, accepts=True)
+    body = _two_speaker_body(language="Portuguese", dialect="pt-BR")
+    body["segments"][1]["target_lang"] = "Spanish"
+    patched_generate(_THREE_LINE_JOB, body)
+    assert model.dialects == ["pt-BR", "<absent>", "pt-BR"]
+
+
+def test_dub_request_dialect_is_optional_and_bounded():
+    one = [{"start": 0.0, "end": 1.0, "text": "oi"}]
+    assert DubRequest(segments=one).dialect is None
+    assert DubRequest(segments=one, dialect="pt-BR").dialect == "pt-BR"
+    with pytest.raises(ValueError):
+        DubRequest(segments=one, dialect="x" * 36)
+
+
+# ── #3129: lines from engines that run on past their text are tail-guarded ──
+
+
+def _guarded_backend(monkeypatch, *, trims: bool):
+    import api.routers.dub_generate as dg
+
+    model = _RefCapturingModel()
+
+    class _TailBackend(_FakeBackend):
+        trims_generated_tail = trims
+
+    async def _resolve(**kwargs):
+        return _TailBackend(model)
+
+    monkeypatch.setattr(dg, "resolve_generation_backend", _resolve)
+    calls = []
+
+    def fake_transcribe(self, audio, sr, language):
+        calls.append({"language": language, "samples": audio.shape[-1]})
+        n = audio.shape[-1] / sr
+        return {"segments": [{"words": [{"word": "x", "start": 0.0, "end": 0.05}]}], "_dur": n}
+
+    monkeypatch.setattr(dg._TailGuard, "_transcribe", fake_transcribe)
+    seen = []
+    import services.tail_guard as tg
+    real = tg.guard_line
+
+    def spy(audio, sr, text, transcribe):
+        seen.append(text)
+        return real(audio, sr, text, transcribe)
+
+    monkeypatch.setattr(tg, "guard_line", spy)
+    return calls, seen
+
+
+def test_tail_guard_checks_each_line_of_a_flagged_engine(patched_generate, monkeypatch):
+    monkeypatch.delenv("OMNIVOICE_DUB_TAIL_GUARD", raising=False)
+    calls, seen = _guarded_backend(monkeypatch, trims=True)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(language="Portuguese"))
+    assert seen == ["oi", "olá", "tudo bem"]
+    assert {c["language"] for c in calls} == {"pt"}  # the track's language, no region
+
+
+def test_tail_guard_is_off_for_other_engines_and_when_disabled(patched_generate, monkeypatch):
+    monkeypatch.delenv("OMNIVOICE_DUB_TAIL_GUARD", raising=False)
+    _calls, seen = _guarded_backend(monkeypatch, trims=False)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(language="Portuguese"))
+    assert seen == []
+
+    monkeypatch.setenv("OMNIVOICE_DUB_TAIL_GUARD", "off")
+    _calls, seen = _guarded_backend(monkeypatch, trims=True)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(language="Portuguese"))
+    assert seen == []
+
+    monkeypatch.setenv("OMNIVOICE_DUB_TAIL_GUARD", "all")
+    _calls, seen = _guarded_backend(monkeypatch, trims=False)
+    patched_generate(_THREE_LINE_JOB, _two_speaker_body(language="Portuguese"))
+    assert len(seen) == 3
+
+
+def test_drama3_declares_its_tail_is_guarded():
+    from engines.audiocpp import AudioCPPBackend, AudioCPPDrama3Backend
+
+    assert AudioCPPDrama3Backend.trims_generated_tail is True
+    assert AudioCPPBackend.trims_generated_tail is False
+
+
+# ── #3129: dub review takes and the per-line seed that keeps a picked take ──
+
+
+def test_a_picked_take_seed_replaces_the_speaker_seed(patched_generate, monkeypatch):
+    from services.tts_backend import speaker_seed
+
+    model = _SeedCapturingModel()
+    _seeded_backend(monkeypatch, model, seeds_speakers=True)
+    body = _two_speaker_body(voice_match="consistent")
+    body["segments"][2]["seed"] = 123456
+    patched_generate(_THREE_LINE_JOB, body)
+    assert model.seeds == [speaker_seed("speaker_1"), speaker_seed("speaker_2"), 123456]
+
+
+def test_a_picked_take_changes_the_line_fingerprint():
+    from schemas.requests import DubSegment
+    from services.incremental import segment_fingerprint
+
+    plain = DubSegment(start=0, end=1, text="oi", profile_id="auto:speaker_1")
+    picked = DubSegment(start=0, end=1, text="oi", profile_id="auto:speaker_1", seed=7)
+    assert plain.seed is None and picked.seed == 7
+
+    def fp(seg):
+        return segment_fingerprint(
+            {"text": seg.text, "profile_id": seg.profile_id, "seed": seg.seed},
+            track_lang="pt", voice_match="consistent")
+
+    assert fp(plain) != fp(picked)
+    # Hashes stored before takes existed (no seed key) stay valid.
+    legacy = segment_fingerprint({"text": "oi", "profile_id": "auto:speaker_1"},
+                                 track_lang="pt", voice_match="consistent")
+    assert fp(plain) == legacy
+
+
+def test_resolve_auto_reference_matches_the_render_paths():
+    from api.routers.dub_generate import resolve_auto_reference
+
+    assert resolve_auto_reference(_DIARIZED_JOB, "profile-123", "0", "consistent") is None
+    ref = resolve_auto_reference(_DIARIZED_JOB, "auto:speaker_2", "1", "consistent")
+    assert (ref.ref_audio, ref.ref_text, ref.single_use, ref.speaker) == (
+        "/v/spk2.wav", "spk2 ref", False, "speaker_2")
+    per_line = resolve_auto_reference(_DIARIZED_JOB, "auto:speaker_1", "0", "per_line")
+    assert (per_line.ref_audio, per_line.single_use) == ("/v/seg0.wav", True)
+
+
+def _takes_env(patched_generate, monkeypatch, tmp_path):
+    import api.routers.dub_generate as dg
+    import services.pronunciation as pron
+
+    model = _SeedCapturingModel()
+    _seeded_backend(monkeypatch, model, seeds_speakers=True)
+    patched_generate(_DIARIZED_JOB, {**_two_speaker_body(), "segments": _two_speaker_body()["segments"][:1],
+                                     "segment_ids": ["0"]})
+    model.seeds.clear()
+
+    async def direct(fn, **kw):
+        return fn()
+
+    monkeypatch.setattr(dg, "run_on_gpu_pool_guarded", direct)
+    monkeypatch.setattr(pron, "prepare_speech_text", lambda text, lang, **kw: text)
+    monkeypatch.setattr(dg, "warn_if_ref_missing", lambda ref, **kw: ref)
+    monkeypatch.setenv("OMNIVOICE_DUB_TAIL_GUARD", "off")
+    return dg, model
+
+
+def test_takes_are_new_seeds_voiced_like_the_render(patched_generate, monkeypatch, tmp_path):
+    dg, model = _takes_env(patched_generate, monkeypatch, tmp_path)
+    req = dg.TakesRequest(segment_id="0", text="oi", language="Portuguese", language_code="pt",
+                          profile_id="auto:speaker_1", count=3)
+    resp = asyncio.run(dg.generate_takes("jobX", req))
+    seeds = [t["seed"] for t in resp["takes"]]
+    assert len(set(seeds)) == 3 and model.seeds == seeds
+    assert all(t["url"] == f"/dub/takes/jobX/0/{t['seed']}.wav" for t in resp["takes"])
+    served = asyncio.run(dg.get_take("jobX", "0", f"{seeds[0]}.wav"))
+    assert served.path.endswith(f"{seeds[0]}.wav")
+
+
+def test_takes_refuse_voices_not_cloned_from_the_video(patched_generate, monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    dg, _model = _takes_env(patched_generate, monkeypatch, tmp_path)
+    req = dg.TakesRequest(segment_id="0", text="oi", profile_id="my-saved-voice")
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(dg.generate_takes("jobX", req))
+    assert err.value.status_code == 400
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/b", "..", "a" * 200])
+def test_take_paths_cannot_leave_the_job(patched_generate, monkeypatch, tmp_path, bad):
+    from fastapi import HTTPException
+
+    dg, _model = _takes_env(patched_generate, monkeypatch, tmp_path)
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(dg.get_take("jobX", bad, "1.wav"))
+    assert err.value.status_code in (400, 404)
+    with pytest.raises(HTTPException):
+        asyncio.run(dg.get_take("jobX", "0", "../../etc.wav"))

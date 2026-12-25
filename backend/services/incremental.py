@@ -88,6 +88,10 @@ def segment_fingerprint(
         payload["track_lang"] = str(track_lang)
     if voice_match and voice_match != "per_line":
         payload["voice_match"] = str(voice_match)
+    # A take picked in dub review (#3129) changes the line's audio. Mixed in
+    # only when set, so every hash stored before takes existed keeps its value.
+    if seg.get("seed") is not None:
+        payload["seed"] = int(seg["seed"])
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(blob.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
 

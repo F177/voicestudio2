@@ -18,6 +18,7 @@ from services import model_licenses as ml
     ("openrail", "conditions"),
     ("CC-BY-SA-4.0", "conditions"),
     ("Llama-3.2", "conditions"),
+    ("Fish Audio Community License 1.0", "conditions"),
     ("CC-BY-NC-4.0", "noncommercial"),
     ("CC-BY-NC (version unspecified); Higgs Audio 2; Meta Llama 3", "noncommercial"),
     ("CC-BY-NC-SA-4.0 AND Llama-3.2", "noncommercial"),

@@ -36,6 +36,26 @@ WHISPER_ASR_BACKENDS = frozenset({
 })
 
 
+def chunk_language_hint(override: str | None, detected: str | None) -> str | None:
+    """Language to transcribe the next chunk in: the user's choice, else what
+    the earlier chunks detected.
+
+    Each 30 s chunk used to detect its own language, and a chunk of crowd
+    noise and fast speech could come back as another language entirely: the
+    second half of an English stand-up short was transcribed as invented
+    Welsh and dubbed as such (#3129). A real mid-video language switch is
+    rare in dubbing; ``OMNIVOICE_TRANSCRIBE_LOCK_LANGUAGE=0`` restores
+    per-chunk detection for those.
+    """
+    if override:
+        return override
+    import os
+
+    if os.environ.get("OMNIVOICE_TRANSCRIBE_LOCK_LANGUAGE", "1").strip() == "0":
+        return None
+    return detected or None
+
+
 def asr_source_language(source_language: str | None, backend_id: str | None) -> str | None:
     """Adapt a stored dub language to the selected ASR without mutating the job.
 
@@ -345,3 +365,38 @@ def _vocabulary_language(name: str) -> str | None:
     if code in DUB_SOURCE_LANG_CODES:
         return code
     return _CODE_ALIASES.get(code) or macrolanguage_of(code)
+
+
+
+#: ISO 639-1 → ISO 639-2/T for container language tags. MP4 keeps only
+#: three-letter codes: a dub tagged "pt" was written with no language at all,
+#: so players choosing a track by language could pick the original (#3129).
+_ISO639_2 = {
+    "af": "afr", "am": "amh", "ar": "ara", "az": "aze", "be": "bel", "bg": "bul",
+    "bn": "ben", "bo": "bod", "bs": "bos", "ca": "cat", "cs": "ces", "cy": "cym",
+    "da": "dan", "de": "deu", "el": "ell", "en": "eng", "es": "spa", "et": "est",
+    "eu": "eus", "fa": "fas", "fi": "fin", "fil": "fil", "fr": "fra", "ga": "gle",
+    "gl": "glg", "gu": "guj", "ha": "hau", "he": "heb", "hi": "hin", "hr": "hrv",
+    "hu": "hun", "hy": "hye", "id": "ind", "is": "isl", "it": "ita", "ja": "jpn",
+    "jw": "jav", "jv": "jav", "ka": "kat", "kk": "kaz", "km": "khm", "kn": "kan",
+    "ko": "kor", "ku": "kur", "ky": "kir", "lo": "lao", "lt": "lit", "lv": "lav",
+    "mi": "mri", "mk": "mkd", "ml": "mal", "mn": "mon", "mr": "mar", "ms": "msa",
+    "mt": "mlt", "my": "mya", "ne": "nep", "nl": "nld", "no": "nor", "nb": "nob",
+    "pa": "pan", "pl": "pol", "ps": "pus", "pt": "por", "ro": "ron", "ru": "rus",
+    "si": "sin", "sk": "slk", "sl": "slv", "so": "som", "sq": "sqi", "sr": "srp",
+    "sv": "swe", "sw": "swa", "ta": "tam", "te": "tel", "th": "tha", "tl": "tgl",
+    "tr": "tur", "uk": "ukr", "ur": "urd", "uz": "uzb", "vi": "vie", "xh": "xho",
+    "yi": "yid", "yo": "yor", "yue": "yue", "zh": "zho", "zu": "zul",
+}
+
+
+def container_language_tag(code: str | None) -> str:
+    """Three-letter language tag for an audio track ("pt-BR" → "por").
+
+    Unknown or empty codes give "und", which every container accepts.
+    """
+    raw = str(code or "").strip().lower().replace("_", "-")
+    if len(raw) == 3 and raw.isalpha() and raw not in _ISO639_2:
+        return raw  # already a three-letter code
+    base = raw.split("-")[0]
+    return _ISO639_2.get(raw) or _ISO639_2.get(base) or "und"

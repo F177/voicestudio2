@@ -227,8 +227,10 @@ Manually selected saved voices use their stored reference recording and transcri
 on every segment, including designed voices and clones with style instructions.
 A locked voice uses its locked take; legacy instruction-only voices still use
 their description and seed without a reference recording.
-These choices persist in working drafts and projects and are sent to generation;
-existing defaults remain Strict slot and Per line. Interrupted generation retains
+These choices persist in working drafts and projects and are sent to generation.
+New sessions default to Strict slot and **Consistent** voice matching, so each
+character keeps one voice for the whole dub; drafts and projects saved with
+Per line keep it. API clients that omit `voice_match` still get `per_line`. Interrupted generation retains
 its submitted timing strategy. Completed output retains that strategy separately
 from current controls, so changing the next render's settings does not change the
 export capability of existing audio. Stretch Video output disables incompatible

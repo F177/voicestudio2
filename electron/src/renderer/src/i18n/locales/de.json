@@ -4317,5 +4317,31 @@
       "failed": "Fehlgeschlagen",
       "cancelled": "Abgebrochen"
     }
+  },
+  "dubReview": {
+    "title": "Prüfung",
+    "stageTranscript": "1 · Sätze & Sprecher",
+    "stageDub": "2 · Synchronisation",
+    "dubNotReady": "Erst die Synchronisation erzeugen",
+    "progress": "{{done}} von {{total}} geprüft",
+    "suspiciousCount": "{{n}} zuerst prüfen",
+    "next": "Nächste zur Prüfung",
+    "allDone": "Alles geprüft",
+    "playOriginal": "Original",
+    "playDub": "Synchro",
+    "takes": "3 Takes",
+    "takesLoading": "Takes werden erzeugt…",
+    "takesUnavailable": "Takes brauchen eine aus dem Video geklonte Stimme",
+    "takesHint": "Anhören und den besten Take wählen",
+    "takeLabel": "Take {{number}}",
+    "useTake": "Verwenden",
+    "takePicked": "gewählter Take",
+    "reviewed": "Geprüft",
+    "reason": {
+      "translation": "Übersetzung",
+      "timing": "Timing",
+      "speed": "beschleunigt",
+      "recognition": "Wörter prüfen"
+    }
   }
 }

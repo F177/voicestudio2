@@ -4319,5 +4319,31 @@
       "failed": "Échec",
       "cancelled": "Annulé"
     }
+  },
+  "dubReview": {
+    "title": "Relecture",
+    "stageTranscript": "1 · Phrases et locuteurs",
+    "stageDub": "2 · Doublage",
+    "dubNotReady": "Générez d’abord le doublage",
+    "progress": "{{done}} sur {{total}} relues",
+    "suspiciousCount": "{{n}} à vérifier d’abord",
+    "next": "Suivante à relire",
+    "allDone": "Tout est relu",
+    "playOriginal": "Original",
+    "playDub": "Doublage",
+    "takes": "3 prises",
+    "takesLoading": "Génération des prises…",
+    "takesUnavailable": "Les prises nécessitent une voix clonée depuis la vidéo",
+    "takesHint": "Écoutez et choisissez la meilleure prise",
+    "takeLabel": "Prise {{number}}",
+    "useTake": "Utiliser",
+    "takePicked": "prise choisie",
+    "reviewed": "Relue",
+    "reason": {
+      "translation": "traduction",
+      "timing": "timing",
+      "speed": "accélérée",
+      "recognition": "vérifier les mots"
+    }
   }
 }

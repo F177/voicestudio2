@@ -51,6 +51,17 @@ _ESTIMATES: dict[str, dict] = {
         "destination": "hf_model_cache",
         "deduplication": None,
     },
+    "audiocpp-drama3": {
+        # Pinned Q4_K_S package plus LICENSE/NOTICE/README (measured on the
+        # 060acc8 revision: 24,603,394,560 bytes for the GGUF).
+        "package_download_bytes": 24_603_424_000,
+        "unique_installed_bytes": 24_603_424_000,
+        "potentially_shared_bytes": 0,
+        "temporary_free_bytes": None,
+        "confidence": "estimated",
+        "destination": "hf_model_cache",
+        "deduplication": None,
+    },
 }
 _MODEL_REPOS = {
     "omnivoice": "k2-fsa/OmniVoice",
@@ -58,6 +69,7 @@ _MODEL_REPOS = {
     "audiocpp": "audio-cpp/audio.cpp-gguf",
     # Catalogue identity of a package in the shared audio.cpp repo (#2665).
     "audiocpp-dots": "audio-cpp/audio.cpp-gguf:dots-tts-soar-q8_0",
+    "audiocpp-drama3": "Jmica/Drama-3-GGUF",
 }
 
 
